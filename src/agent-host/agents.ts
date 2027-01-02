@@ -2030,7 +2030,6 @@ export class AgentManager {
           if (connection.isClosed) {
             throw new AgentRequestError('closed', 'The agent connection closed')
           }
-          // Stopping waits for slot.starting, so keep this outside the startup promise.
           if (slot.def.id === 'antigravity') {
             void this.usageLimits.readSignInMethod(slot).catch((error: unknown) => {
               diagnostics.log('warn', [slot.name, agentError(error).message].join(': '))
@@ -5269,6 +5268,7 @@ export class AgentManager {
    * start that has launched its process, up to 30 s of `initialize`: it stops that process now.
    */
   private async stopProcess(slot: Slot, runtime?: AgentRuntime): Promise<void> {
+    if (runtime && slot.runtime !== runtime) return
     for (const timer of [slot.idleTimer, slot.progressTimer]) {
       if (timer) clearTimeout(timer)
     }
@@ -5283,6 +5283,7 @@ export class AgentManager {
     if (slot.optionsRemoval) await settledWithin(slot.optionsRemoval, REMOVAL_WAIT_MS)
     const launched = slot.launched
     if (!launched || (runtime && slot.runtime !== runtime)) return
+    if (runtime && (this.hooks.liveSessions(slot.id) > 0 || slot.openings.size > 0)) return
     slot.intentionalStop = true
     slot.state = 'stopping'
     this.emit(slot)

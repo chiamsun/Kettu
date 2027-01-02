@@ -125,7 +125,7 @@ import {
   readStandaloneCliLimits,
   usesStandaloneCliLimitsProbe,
 } from './auth-refresh'
-import { askLive, canAskLive } from './antigravity-live'
+import { askLive, canAskLive, reconcileAntigravityIdentity } from './antigravity-live'
 import type { ClaudeConfiguredSyncOptions, ClaudeConfiguredSyncResult } from './claude-auth-sync'
 import { prepareCodexLimitsRead } from './codex-auth-sync'
 import {
@@ -236,7 +236,7 @@ export interface UsageLimitsHost {
 export class UsageLimits {
   private readonly turns = new ReadTurns()
 
-  constructor(private readonly host: UsageLimitsHost) {}
+  constructor(readonly host: UsageLimitsHost) {}
 
   /** Applies what a read of Cursor's usage tells of on-demand spending to the windows just read. */
   private syncCursorExtraUsage(slot: Slot, usage: VendorUsage, now: number): void {
@@ -1302,11 +1302,8 @@ export class UsageLimits {
     }
     if (!versionAtLeast(version, ANTIGRAVITY_USAGE_VERSION)) return
 
-    const beforeSync = await this.syncAntigravityIdentity(slot)
+    const beforeSync = await reconcileAntigravityIdentity(this, slot, slot.agyPlanNeedsRefresh)
     let method = beforeSync.method
-    if (beforeSync.accountSwitched || slot.agyPlanNeedsRefresh) {
-      await this.releaseAfterAntigravitySwitch(slot)
-    }
     // Isolated probe accounts (added accounts and file-backed default accounts) run `agy usage --json`
     // in a probe home without `conversations/`, avoiding races with active ACP sessions. Keyring-backed
     // default accounts prefer in-process ACP `/usage` on agy 1.5.31+ while busy, or defer.
@@ -1458,8 +1455,7 @@ export class UsageLimits {
     // `agy -p "/usage"` authenticates with the active keyring/file token and writes the observed
     // email into a fresh CLI log. An account found changed only now may have changed after the read
     // began, so its numbers are read again.
-    if ((await this.syncAntigravityIdentity(slot)).accountSwitched) {
-      await this.releaseAfterAntigravitySwitch(slot)
+    if ((await reconcileAntigravityIdentity(this, slot)).accountSwitched) {
       slot.agyOptionsAllowShrink = true
     }
     if (readForOther(slot, epoch)) return
@@ -1910,13 +1906,16 @@ export class UsageLimits {
     return observed.sourceKey
   }
 
-  /** Releases idle sessions after a switch; an observed runtime protects replacements. */
-  async releaseAfterAntigravitySwitch(slot: Slot, runtime?: AgentRuntime): Promise<void> {
-    void this.cancelAntigravityUsage(slot)
+  /**
+   * Releases idle sessions and stops a stale idle Antigravity control process after an account
+   * switch so the next plan probe spawns a fresh process with the new credentials.
+   */
+  async releaseAfterAntigravitySwitch(slot: Slot, runtime?: Slot['runtime'], cancelUsage = true) {
+    if (cancelUsage) void this.cancelAntigravityUsage(slot)
     await this.host.hooks().accountChanged(slot.id)
-    if (runtime && slot.runtime !== runtime) return
+    if (runtime === null || (runtime && slot.runtime !== runtime)) return
     // Only count user sessions: hidden sessions run on the old account.
-    if (slot.runtime && this.host.hooks().liveSessions(slot.id) === 0) {
+    if (slot.runtime && this.host.hooks().liveSessions(slot.id) === 0 && slot.openings.size === 0) {
       await this.host.stopProcess(slot, runtime)
     }
   }
@@ -2058,7 +2057,11 @@ export class UsageLimits {
     slot.agyAcceptedEmail = this.sharedAntigravityEmail(slot)
   }
 
-  /** Returns a changed shared account until accepted; clients ask before sending a message. */
+  /**
+   * The account the default Antigravity agent's shared sign-in was changed to outside Kettu, until
+   * the user accepts it with `accept`; null when it is the one they know. An agent with a sign-in
+   * of its own never has one. Clients ask before they send a message.
+   */
   async checkSharedAccount(agentId: AgentId, accept?: string): Promise<string | null> {
     const slot = this.host.registeredSlot(agentId)
     if (!this.sharesAntigravitySignIn(slot) || this.host.isDisabled(agentId)) return null
@@ -2072,9 +2075,8 @@ export class UsageLimits {
       ])
       clearTimeout(timer)
     }
-    const { accountSwitched } = await this.syncAntigravityIdentity(slot)
+    const { accountSwitched } = await reconcileAntigravityIdentity(this, slot)
     if (accountSwitched) {
-      await this.releaseAfterAntigravitySwitch(slot)
       this.refreshLimits(agentId).catch(() => {})
     }
     const email = this.sharedAntigravityEmail(slot)
@@ -2087,29 +2089,12 @@ export class UsageLimits {
     return email !== null && known !== null && !sameEmail(known, email) ? email : null
   }
 
-  /** Reads external identity changes and releases their idle runtime after startup settles. */
+  /**
+   * The method a `sharesSignIn` agent is signed in with, its own files read again; it may have
+   * changed outside Kettu, in its terminal sign-in or its app.
+   */
   async readSignInMethod(slot: Slot): Promise<string | null> {
-    const runtime = slot.runtime
-    const pending = slot.starting
-    const sync = await this.syncAntigravityIdentity(slot)
-    if (sync.accountSwitched) {
-      const release = (target: AgentRuntime | null) =>
-        slot.runtime === target
-          ? this.releaseAfterAntigravitySwitch(slot, target ?? undefined)
-          : undefined
-      if (pending) {
-        const done = pending.then(
-          (started) => release(runtime ?? started),
-          () => release(null),
-        )
-        if (slot.starting !== pending) await done
-        else
-          void done.catch((error: unknown) => {
-            this.host.deps.diagnostics.log('warn', agentError(error).message)
-          })
-      } else await release(runtime)
-    }
-    return sync.method
+    return (await reconcileAntigravityIdentity(this, slot)).method
   }
 
   async syncAntigravityIdentity(

@@ -2,12 +2,14 @@
 // session of a process that is already there, so it starts nothing and no turn notices it.
 
 import { withOperationTimeout } from './auth-refresh'
+import { agentError } from './errors'
 import type { UsageLimits } from './limits'
 import type { Slot } from './slot'
 import { AGY_ACP_DEFER_COOLDOWN_MS } from './timings'
 
 /** The question ends by itself, but opening the session for it may not. */
 const LIVE_ANSWER_MS = 45_000
+const pendingReleases = new WeakMap<Slot, Promise<void>>()
 
 /**
  * What asking brought: the limits are `read`, the connection could not tell them (`unsure`), or
@@ -38,9 +40,8 @@ export function askLive(limits: UsageLimits, slot: Slot): Promise<LiveAnswer> {
 }
 
 async function ask(limits: UsageLimits, slot: Slot): Promise<LiveAnswer> {
-  const { accountSwitched } = await limits.syncAntigravityIdentity(slot)
+  const { accountSwitched } = await reconcileAntigravityIdentity(limits, slot)
   if (accountSwitched) {
-    await limits.releaseAfterAntigravitySwitch(slot)
     return 'moved'
   }
   // The process may still answer for a sign-in whose file is gone.
@@ -64,4 +65,30 @@ async function ask(limits: UsageLimits, slot: Slot): Promise<LiveAnswer> {
   // No numbers are no quota used up: the known ones stay, and the agent's own report tells more.
   slot.agyLiveHeldUntil = Date.now() + AGY_ACP_DEFER_COOLDOWN_MS
   return 'unsure'
+}
+
+export async function reconcileAntigravityIdentity(limits: UsageLimits, slot: Slot, force = false) {
+  const runtime = slot.runtime
+  const pending = slot.starting
+  const sync = await limits.syncAntigravityIdentity(slot)
+  if (sync.accountSwitched || force) {
+    void limits.cancelAntigravityUsage(slot)
+    const done = pending
+      ? pending.then(
+          (started) => limits.releaseAfterAntigravitySwitch(slot, runtime ?? started, false),
+          () => limits.releaseAfterAntigravitySwitch(slot, null, false),
+        )
+      : limits.releaseAfterAntigravitySwitch(slot, runtime, false)
+    const tracked = done.finally(() => {
+      if (pendingReleases.get(slot) === tracked) pendingReleases.delete(slot)
+    })
+    pendingReleases.set(slot, tracked)
+    // A startup observer cannot await the start that is waiting for it.
+    if (pending && slot.starting === pending)
+      void tracked.catch((error: unknown) => {
+        limits.host.deps.diagnostics.log('warn', [slot.name, agentError(error).message].join(': '))
+      })
+    else await tracked
+  } else if (!slot.starting) await pendingReleases.get(slot)
+  return sync
 }
