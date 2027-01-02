@@ -1,13 +1,6 @@
 // Kettu's own session and thread model, shared by the agent host and the renderer.
 // It never imports ACP types; only the mapper in src/agent-host/acp/ does.
 
-/** A standalone compaction request, optionally with summarization instructions. */
-export function isCompactCommand(content: readonly { type: string; text?: string }[]): boolean {
-  if (content.length !== 1) return false
-  const first = content[0]
-  return first?.type === 'text' && /^\s*\/compact(?:\s|$)/i.test(first.text ?? '')
-}
-
 import {
   booleanConfigValue,
   isConfigValue,
@@ -203,6 +196,13 @@ import type { SessionImportInfo } from './session-import'
 import { textWidth } from './text-width'
 import { cutText } from './whole-text'
 
+/** A standalone compaction request, optionally with summarization instructions. */
+export function isStandaloneCompactCommand(
+  content: readonly { type: string; text?: string }[],
+): boolean {
+  const first = content.length === 1 ? content[0] : null
+  return first?.type === 'text' && /^\s*\/compact(?:\s|$)/i.test(first.text ?? '')
+}
 export type {
   SwarmBadgeSummary,
   SwarmMember,

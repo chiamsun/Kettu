@@ -12,6 +12,7 @@ import {
   failedTurnRetryContent,
   fenceToolOutput,
   hasTrailingRetryableNotice,
+  isStandaloneCompactCommand,
   isAttachment,
   isDiffHunk,
   isKettuDividerEvent,
@@ -3320,21 +3321,21 @@ describe('shared compact command classification (#15111)', () => {
     ['/clear', false],
     ['Please /compact', false],
     ['', false],
-  ])('classifies %j as compact=%s', async (text, expected) => {
-    const { isCompactCommand } = await import('./thread')
-    expect(isCompactCommand([{ type: 'text', text }])).toBe(expected)
+  ])('classifies %j as compact=%s', (text, expected) => {
+    expect(isStandaloneCompactCommand([{ type: 'text', text }])).toBe(expected)
   })
 
-  it('rejects absent, non-text and mixed business content', async () => {
-    const { isCompactCommand } = await import('./thread')
-    expect(isCompactCommand([])).toBe(false)
-    expect(isCompactCommand([{ type: 'image' }])).toBe(false)
+  it('rejects absent, non-text and mixed business content', () => {
+    expect(isStandaloneCompactCommand([])).toBe(false)
+    expect(isStandaloneCompactCommand([{ type: 'image' }])).toBe(false)
     expect(
-      isCompactCommand([
+      isStandaloneCompactCommand([
         { type: 'text', text: '/compact' },
         { type: 'text', text: 'Fix bug' },
       ]),
     ).toBe(false)
-    expect(isCompactCommand([{ type: 'text', text: '/compact' }, { type: 'image' }])).toBe(false)
+    expect(
+      isStandaloneCompactCommand([{ type: 'text', text: '/compact' }, { type: 'image' }]),
+    ).toBe(false)
   })
 })

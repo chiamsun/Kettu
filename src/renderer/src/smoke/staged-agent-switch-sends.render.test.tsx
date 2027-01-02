@@ -381,7 +381,7 @@ describe('compact suggestion composer sends (#15111)', () => {
 
   const suggestion = () => useThreadsStore.getState().replicas[SESSION]!.state!.session.suggestion
 
-  async function send(text: string, status: 'ready' | 'running') {
+  async function send(text: string, status: 'ready' | 'running', withComment = false) {
     seedSession({ status, suggestion: 'Run targeted tests' })
     useThreadsStore.setState((s) => ({
       replicas: {
@@ -397,6 +397,19 @@ describe('compact suggestion composer sends (#15111)', () => {
           })
         : undefined
     writeDraft(SESSION, text)
+    if (withComment) {
+      const { setReplyComments } = await import('@renderer/stores/reply-comments')
+      setReplyComments(SESSION, [
+        {
+          id: 'comment-1',
+          entryId: 'answer-1',
+          passage: 'A passage',
+          start: 0,
+          end: 9,
+          comment: 'Fix this passage',
+        },
+      ])
+    }
     const view = render(
       <TooltipProvider>
         <Composer
@@ -419,7 +432,9 @@ describe('compact suggestion composer sends (#15111)', () => {
     const params = calls.find((call) => call.method === 'sessions.queue')!.params as {
       content: import('@shared/thread').UserContent[]
     }
-    expect(params.content).toEqual([{ type: 'text', text }])
+    expect(params.content).toEqual([
+      { type: 'text', text: withComment ? '> A passage\n\nFix this passage\n\n' + text : text },
+    ])
     return { answer, content: params.content }
   }
 
@@ -468,6 +483,20 @@ describe('compact suggestion composer sends (#15111)', () => {
       expect(suggestion()).toBeNull()
       await patch({ op: 'session.update', changes: { suggestion: 'Inspect the fix' } })
       expect(suggestion()).toBe('Inspect the fix')
+    },
+  )
+
+  it.each(['ready', 'running'] as const)(
+    'clears compact with reply comments through the send button (%s)',
+    async (status) => {
+      const sent = await send('/compact', status, true)
+      expect(calls.find((call) => call.method === 'sessions.queue')!.params).toMatchObject({
+        comments: { count: 1, text: '/compact' },
+      })
+      expect(suggestion()).toBeNull()
+      await act(async () =>
+        sent.answer({ itemId: status === 'running' ? 'queued-comments' : null }),
+      )
     },
   )
 

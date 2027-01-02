@@ -13573,7 +13573,10 @@ describe('compact suggestion persistence (#15111)', () => {
     ...(text ? { markerSuggestion: { text, status: 'hit' as const } } : {}),
   })
 
-  async function fixture(agentId: 'antigravity' | 'codex' = 'antigravity', route = 'marker') {
+  async function fixture(
+    agentId: 'antigravity' | 'codex' | 'pi' = 'antigravity',
+    route = 'marker',
+  ) {
     vi.stubEnv('KETTU_AGY_SUGGEST', route)
     vi.stubEnv('KETTU_CODEX_SUGGEST', route)
     const repo = path.join(dir, 'repo-compact-suggestion')
@@ -13631,9 +13634,13 @@ describe('compact suggestion persistence (#15111)', () => {
       newSession: async () => ({ sessionId: 'compact-session', config: [] }),
       resumeSession: async () => ({ sessionId: 'compact-session', config: [] }),
       closeSession: async () => {},
-      prompt: async () => scripts.shift()?.() ?? result(),
+      prompt: vi.fn(async () => scripts.shift()?.() ?? result()),
       steer: async () => 'injected' as const,
       sampleNextMessage: vi.fn(async () => ({ text: 'Run targeted tests' })),
+      hiddenSessions: true,
+      forkSession: vi.fn(async () => ({ sessionId: 'suggest-fork', config: [] })),
+      collect: vi.fn(async () => ['Run targeted tests']),
+      removeHidden: vi.fn(async () => {}),
       cancel: async () => {},
     }
     const runtime = {
@@ -13641,7 +13648,13 @@ describe('compact suggestion persistence (#15111)', () => {
       kettu: true,
       init: {
         version: '1.5.20',
-        capabilities: { resumeSession: true, steering: true, mcpHttp: true },
+        capabilities: {
+          resumeSession: true,
+          steering: true,
+          mcpHttp: true,
+          forkSession: true,
+          deleteSession: true,
+        },
       },
       connection,
     }
@@ -13674,7 +13687,9 @@ describe('compact suggestion persistence (#15111)', () => {
     const ready = () =>
       vi.waitFor(async () => expect((await snapshot()).session.status).toBe('ready'))
     await ready()
-    expect((await snapshot()).session.suggestion).toBe('Run targeted tests')
+    await vi.waitFor(async () =>
+      expect((await snapshot()).session.suggestion).toBe('Run targeted tests'),
+    )
     return {
       id,
       scripts,
@@ -13812,6 +13827,187 @@ describe('compact suggestion persistence (#15111)', () => {
     expect((await fx.snapshot()).session.suggestionSkippedReason ?? null).toBeNull()
     await fx.sessions.flush()
     expect((await fx.restart()).session.suggestion).toBe('Run targeted tests')
+  })
+
+  it.each([
+    ['codex', 1_000],
+    ['codex', 80_000],
+    ['pi', 1_000],
+    ['pi', 80_000],
+  ] as const)(
+    'skips sampling after automatic compact steered into business work (%s, %s)',
+    async (agentId, used) => {
+      const fx = await fixture(agentId, 'fork')
+      let finish!: (value: PromptResult) => void
+      fx.scripts.push(
+        () =>
+          new Promise<PromptResult>((resolve) => {
+            finish = resolve
+          }),
+      )
+      await fx.send('Continue business work')
+      await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+      const live = fx.internals().live.get(fx.id)!
+      expect(live.turn!.content).toEqual([{ type: 'text', text: 'Continue business work' }])
+      live.turn!.settledByWait = true
+      fx.apply({
+        op: 'session.update',
+        changes: {
+          waitingBackground: true,
+          suggestion: 'Keep the previous next step',
+          usage: { used, size: 200_000, cost: null, tokens: null },
+        },
+      })
+      const samples = fx.connection.sampleNextMessage.mock.calls.length
+      const forks = fx.connection.forkSession.mock.calls.length
+      expect(await fx.internals().compactions.steerAutoCompact(live)).toBe('injected')
+      fx.compact()
+      finish(result())
+      await fx.ready()
+      expect((await fx.snapshot()).session.suggestion).toBe('Keep the previous next step')
+      expect((await fx.snapshot()).session.suggestionSkippedReason ?? null).toBeNull()
+      expect(fx.connection.sampleNextMessage).toHaveBeenCalledTimes(samples)
+      expect(fx.connection.forkSession).toHaveBeenCalledTimes(forks)
+    },
+  )
+
+  it.each([
+    ['codex', 1_000],
+    ['codex', 80_000],
+    ['pi', 1_000],
+    ['pi', 80_000],
+  ] as const)(
+    'samples business work steered into a running compact (%s, %s)',
+    async (agentId, used) => {
+      const fx = await fixture(agentId, 'fork')
+      let finish!: (value: PromptResult) => void
+      fx.scripts.push(
+        () =>
+          new Promise<PromptResult>((resolve) => {
+            finish = resolve
+          }),
+      )
+      await fx.send('/compact')
+      await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+      const live = fx.internals().live.get(fx.id)!
+      expect(live.thread.session.waitingBackground).toBeFalsy()
+      const queued = await fx.sessions.queue(fx.id, [{ type: 'text', text: 'Fix the next issue' }])
+      expect(queued.itemId).toBeTruthy()
+      await fx.sessions.sendNow(fx.id, queued.itemId!)
+      fx.apply({
+        op: 'session.update',
+        changes: { usage: { used, size: 200_000, cost: null, tokens: null } },
+      })
+      const samples = fx.connection.sampleNextMessage.mock.calls.length
+      const forks = fx.connection.forkSession.mock.calls.length
+      fx.reply()
+      finish(result())
+      await fx.ready()
+      if (agentId === 'pi' && used >= 80_000) {
+        expect((await fx.snapshot()).session.suggestionSkippedReason).toBe('context_limit')
+        expect((await fx.snapshot()).session.suggestion).toBeNull()
+        expect(fx.connection.forkSession).toHaveBeenCalledTimes(forks)
+      } else {
+        await vi.waitFor(async () =>
+          expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests'),
+        )
+        expect(fx.connection.sampleNextMessage).toHaveBeenCalledTimes(
+          samples + (agentId === 'codex' ? 1 : 0),
+        )
+        expect(fx.connection.forkSession).toHaveBeenCalledTimes(forks + (agentId === 'pi' ? 1 : 0))
+      }
+    },
+  )
+
+  it('dispatches queued compact with a file reference once at full context', async () => {
+    const fx = await fixture('codex', 'fork')
+    let finish!: (value: PromptResult) => void
+    fx.scripts.push(
+      () =>
+        new Promise<PromptResult>((resolve) => {
+          finish = resolve
+        }),
+    )
+    await fx.send('Business work')
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+    fx.connection.prompt.mockClear()
+    fx.apply({
+      op: 'session.update',
+      changes: { usage: { used: 200_000, size: 200_000, cost: null, tokens: null } },
+    })
+    const content = [
+      { type: 'text' as const, text: '/compact' },
+      {
+        type: 'ref' as const,
+        ref: { kind: 'link' as const, uri: 'file:///tmp/notes.md', name: 'notes.md' },
+      },
+    ]
+    fx.scripts.push(async () => {
+      fx.compact()
+      fx.apply({
+        op: 'session.update',
+        changes: { usage: { used: 1_000, size: 200_000, cost: null, tokens: null } },
+      })
+      return result()
+    })
+    expect((await fx.sessions.queue(fx.id, content)).itemId).toBeTruthy()
+    finish(result())
+    await fx.ready()
+    expect(fx.connection.prompt).toHaveBeenCalledTimes(1)
+    expect(
+      (await fx.snapshot()).entries.filter((entry) => entry.kind === 'user').at(-1),
+    ).toMatchObject({ content })
+  })
+
+  it('clears suggestions when compact carries reply comments', async () => {
+    const fx = await fixture()
+    let finish!: (value: PromptResult) => void
+    fx.scripts.push(
+      () =>
+        new Promise<PromptResult>((resolve) => {
+          finish = resolve
+        }),
+    )
+    await fx.send('/compact')
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+    await fx.sessions.queue(fx.id, [{ type: 'text', text: '/compact' }], undefined, undefined, {
+      count: 1,
+      text: 'Fix this passage',
+    })
+    expect((await fx.snapshot()).session.suggestion).toBeNull()
+    finish(result())
+    await fx.ready()
+  })
+
+  it('queues the reply patch before clearing and ignores rejected output patches', async () => {
+    const fx = await fixture()
+    const live = fx.internals().live.get(fx.id)!
+    const apply = (
+      fx.sessions as unknown as { apply(live: Live, patch: Patch): boolean }
+    ).apply.bind(fx.sessions)
+    const before = live.queue.length
+    expect(apply(live, { op: 'entry.appendText', id: 'missing-answer', text: 'Rejected' })).toBe(
+      false,
+    )
+    expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+    expect(live.queue).toHaveLength(before)
+    const reply: Patch = {
+      op: 'entry.add',
+      entry: { kind: 'agent', id: 'fresh-answer', markdown: '', attachments: [], streaming: true },
+    }
+    expect(apply(live, reply)).toBe(true)
+    expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+    const output: Patch = {
+      op: 'entry.update',
+      id: 'fresh-answer',
+      changes: { markdown: 'Fresh reply' },
+    }
+    expect(apply(live, output)).toBe(true)
+    expect(live.thread.session.suggestion).toBeNull()
+    expect(live.queue.slice(-2)).toEqual([
+      output,
+      { op: 'session.update', changes: { suggestion: null } },
+    ])
   })
 
   it('keeps suggestions during automatic compact steering while waiting on background work', async () => {

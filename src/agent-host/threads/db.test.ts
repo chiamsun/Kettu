@@ -420,7 +420,7 @@ describe('the thread database', () => {
     }
   })
 
-  it.each([undefined, null, 42, {}, []])(
+  it.each([undefined, null, 42, {}, [], '', '  '])(
     'drops absent or malformed stored suggestions (%j)',
     (suggestion) => {
       const parsed = parseStoredSession({ ...EMPTY_SESSION, suggestion })

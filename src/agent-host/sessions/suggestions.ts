@@ -8,7 +8,7 @@ import { type SessionView, type ConfigOption, harnessOf, type StopReason } from 
 import type { AgentRuntime } from '../agent-manager/deps'
 import type { SideAnswerEvents, SideAnswer } from '../connection'
 import { logText } from '../localized-error'
-import { isCompactCommand, type Patch } from '@shared/thread'
+import { isStandaloneCompactCommand, type Patch } from '@shared/thread'
 import type { SessionRecord } from '../storage'
 import {
   type AgySuggestMode,
@@ -264,7 +264,7 @@ export class Suggestions {
       return true
     }
     if (route === null || route === 'claude') return true
-    if (isCompactCommand(turn.content)) return true
+    if (turn.autoCompact || isStandaloneCompactCommand(turn.content)) return true
     if (options.localOnly) return false
     // Routes below issue an extra request on the session connection, so skip them while an
     // idle-boundary proactive `/compact` is in flight.
@@ -478,13 +478,8 @@ export class Suggestions {
   /** New replies supersede the suggestion; replay and compaction do not. */
   clearForReply(live: Live, patch: Patch): void {
     if (live.replaying || !live.thread.session.suggestion) return
-    const kind =
-      patch.op === 'entry.add'
-        ? patch.entry.kind
-        : 'id' in patch
-          ? live.thread.byId[patch.id]?.kind
-          : null
-    if (kind === 'agent' && isTurnOutputPatch(live.thread, patch)) {
+    const id = patch.op === 'entry.add' ? patch.entry.id : 'id' in patch ? patch.id : ''
+    if (live.thread.byId[id]?.kind === 'agent' && isTurnOutputPatch(live.thread, patch)) {
       this.host.update(live, { suggestion: null })
     }
   }

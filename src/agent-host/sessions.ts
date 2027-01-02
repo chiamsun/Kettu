@@ -1,6 +1,7 @@
 // Live sessions: the authoritative thread state, prompts, permissions, cancellation, the
 // session lifecycle, sub-sessions, and the session index.
 
+import { isStandaloneCompactCommand } from '@shared/thread'
 import { AGENT_INBOX_ARCHIVED_LABEL } from '@shared/agent-inbox'
 import { normalizeWorktreeBaseBranch } from '@shared/branch-name'
 import { evaluateExistingWorktreeAccess } from './sessions/external-worktree-policy'
@@ -5743,7 +5744,6 @@ export class SessionManager {
       return false
     }
     const normalized = compactToolDiffPatch(live.thread, patch)
-    this.suggestions.clearForReply(live, normalized)
     if (
       normalized.op === 'entry.add' &&
       !live.replaying &&
@@ -5792,6 +5792,7 @@ export class SessionManager {
     }
     this.pluginSessions.patched(live, normalized)
     live.queue.push(normalized)
+    this.suggestions.clearForReply(live, normalized)
     return true
   }
 
@@ -19162,7 +19163,9 @@ export class SessionManager {
         turnStartedAt: now,
         turnStartUsed: knownUsed(live.thread.session.usage),
         updatedAt: now,
-        ...(!isCompactCommand(resolved.shown) ? { suggestion: null } : {}),
+        ...(live.thread.session.suggestion && !isStandaloneCompactCommand(resolved.shown)
+          ? { suggestion: null }
+          : {}),
         ...(live.thread.session.suggestionSkippedReason ? { suggestionSkippedReason: null } : {}),
       })
       if (live.turn && !live.turn.ended) {
@@ -19591,6 +19594,7 @@ export class SessionManager {
           const own = !item.approval && !item.kettu && !item.from
           this.noteTurnOrigin(live, [{ ...item, own }], { joins: true, content: item.content })
           applyMidTurnSteerAttendance(live, item, own)
+          if (isStandaloneCompactCommand(live.turn.content)) live.turn.content = resolved.shown
           if (own) {
             live.turn.userSteered = true
             live.turn.delegatedWork = false
@@ -19604,7 +19608,9 @@ export class SessionManager {
         this.update(live, {
           queue: rest,
           ...(rest.length === 0 ? { queuePaused: false } : {}),
-          ...(!isCompactCommand(resolved.shown) ? { suggestion: null } : {}),
+          ...(live.thread.session.suggestion && !isStandaloneCompactCommand(resolved.shown)
+            ? { suggestion: null }
+            : {}),
           ...(live.thread.session.suggestionSkippedReason ? { suggestionSkippedReason: null } : {}),
           ...(fromWaiting
             ? {
@@ -20027,8 +20033,7 @@ export class SessionManager {
       turnStartUsed: knownUsed(live.thread.session.usage),
       error: null,
       updatedAt: now,
-      // Compaction alone does not supersede the last business reply.
-      ...(!isCompactCommand(content) ? { suggestion: null } : {}),
+      ...(!isStandaloneCompactCommand(content) ? { suggestion: null } : {}),
       cacheDrop: null,
       modelWait: null,
       ...(live.thread.session.rewound ? { rewound: null } : {}),

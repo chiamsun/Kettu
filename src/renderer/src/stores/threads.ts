@@ -10,7 +10,7 @@ import {
   coalescePatches,
   hasToolDigest,
   insertEntriesBefore,
-  isCompactCommand,
+  isStandaloneCompactCommand,
   isOptimisticSendingId,
   isValidEntryId,
   prependEntries,
@@ -1973,7 +1973,8 @@ function isIdleStatus(status: SessionStatus): boolean {
 
 function hasPendingSend(sessionId: string): boolean {
   return (
-    (sending.get(sessionId)?.length ?? 0) > 0 || (suggestionHolds.get(sessionId)?.size ?? 0) > 0
+    sending.get(sessionId)?.some(({ entry }) => !isStandaloneCompactCommand(entry.content)) ||
+    (suggestionHolds.get(sessionId)?.size ?? 0) > 0
   )
 }
 
@@ -2047,7 +2048,7 @@ export function suppressSuggestion(
   sessionId: string,
   content: UserContent[] = [],
 ): (restore?: boolean) => void {
-  if (isCompactCommand(content)) return () => undefined
+  if (isStandaloneCompactCommand(content)) return () => undefined
   const replica = useThreadsStore.getState().replicas[sessionId]
   const hold: SuggestionHold = {
     clearedSuggestion: replica?.state?.session.suggestion ?? null,
@@ -2096,7 +2097,9 @@ export function showSending(
     sentAt: Date.now(),
     after,
     empty: Boolean(replica?.state) && after === null,
-    clearedSuggestion: replica?.state?.session.suggestion ?? null,
+    clearedSuggestion: isStandaloneCompactCommand(content)
+      ? null
+      : (replica?.state?.session.suggestion ?? null),
     suggestionSuperseded: false,
   }
   list.push(item)
@@ -2184,7 +2187,7 @@ function matchBatchEchoes(batch: PatchBatch): MatchedEchoes {
     if (gone) {
       entries.add(echo)
       settledIds.push(gone.entry.id)
-      if (!isCompactCommand(echo.content)) lastEchoIndex = i
+      if (!isStandaloneCompactCommand(echo.content)) lastEchoIndex = i
     }
     if (remaining.length === 0) break
   }
@@ -2199,17 +2202,14 @@ function applySettledSending(
   patches: readonly Patch[],
 ): ThreadState {
   for (const id of matched.settledIds) state = withoutEntry(state, id)
+  if (suggestionHolds.has(sessionId)) state = withClearedSuggestion(state)
+  if (matched.lastEchoIndex >= 0 && !hasSuggestionAfter(patches, matched.lastEchoIndex))
+    state = withClearedSuggestion(state)
   if (matched.remaining.length === 0) {
     sending.delete(sessionId)
-    if (matched.lastEchoIndex >= 0 && !hasSuggestionAfter(patches, matched.lastEchoIndex)) {
-      state = withClearedSuggestion(state)
-    }
-    if (suggestionHolds.has(sessionId)) state = withClearedSuggestion(state)
     return state
   }
   sending.set(sessionId, matched.remaining)
-  if (matched.lastEchoIndex >= 0 && !hasSuggestionAfter(patches, matched.lastEchoIndex))
-    state = withClearedSuggestion(state)
   return withSending(sessionId, state)
 }
 
@@ -2244,7 +2244,7 @@ function settleSnapshot(sessionId: string, state: ThreadState): ThreadState {
 /** `state` with the messages still sending at its end, in the order they were sent. */
 function withSending(sessionId: string, state: ThreadState): ThreadState {
   const list = sending.get(sessionId) ?? []
-  if (list.some(({ entry }) => !isCompactCommand(entry.content)))
+  if (list.some(({ entry }) => !isStandaloneCompactCommand(entry.content)))
     state = withClearedSuggestion(state)
   const ids = new Set(list.map((item) => item.entry.id))
   const tail = state.order.slice(state.order.length - list.length)

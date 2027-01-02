@@ -292,7 +292,9 @@ export function parseStoredSession(value: unknown): StoredSession | null {
     speed: isOutputSpeed(value.speed) ? value.speed : null,
     lastRequest: isCompletedLastRequest(value.lastRequest) ? value.lastRequest : null,
     turnCache: isTurnCacheTotals(value.turnCache) ? value.turnCache : null,
-    ...(typeof value.suggestion === 'string' ? { suggestion: value.suggestion } : {}),
+    ...(typeof value.suggestion === 'string' && value.suggestion.trim() !== ''
+      ? { suggestion: value.suggestion }
+      : {}),
     ...(swarm ? { swarm } : {}),
   }
 }

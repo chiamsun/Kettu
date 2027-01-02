@@ -1,7 +1,28 @@
 // Context-overflow compaction capability checks across agent harnesses.
 
 import { describe, expect, it } from 'vitest'
-import { isContextOverflowError, supportsCompactCommand } from './context-overflow'
+import {
+  isCompactCommand,
+  isContextOverflowError,
+  supportsCompactCommand,
+} from './context-overflow'
+
+describe('compact prefix compatibility (#15111)', () => {
+  it('recognizes compact with attachments and additional blocks', () => {
+    expect(
+      isCompactCommand([
+        { type: 'text', text: '/compact' },
+        { type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' },
+      ]),
+    ).toBe(true)
+    expect(
+      isCompactCommand([
+        { type: 'text', text: ' /CoMpAcT focus on tests' },
+        { type: 'text', text: 'Additional context' },
+      ]),
+    ).toBe(true)
+  })
+})
 
 describe('supportsCompactCommand', () => {
   it('recognizes DeepSeek Harness even before commands are populated', () => {

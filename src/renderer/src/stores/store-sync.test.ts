@@ -416,6 +416,50 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       },
     )
 
+    it.each([false, true])(
+      'honors concurrent holds while compact remains pending (business echo=%s)',
+      async (business) => {
+        const fx = await fixture()
+        fx.threads.showSending(fx.id, fx.content('/compact'))
+        if (business) fx.threads.showSending(fx.id, fx.content('Continue'))
+        const release = fx.threads.suppressSuggestion(fx.id)
+        fx.batch(...(business ? [fx.echo('Continue')] : []), fx.recommend('Too early'))
+        expect(fx.suggestion()).toBeNull()
+        fx.batch(fx.echo('/compact'), fx.recommend('Still held'))
+        expect(fx.suggestion()).toBeNull()
+        release()
+        fx.batch(fx.recommend('After release'))
+        expect(fx.suggestion()).toBe('After release')
+      },
+    )
+
+    it('never resurrects a compact suggestion superseded by a business echo', async () => {
+      const fx = await fixture()
+      const compact = fx.threads.showSending(fx.id, fx.content('/compact'))
+      fx.threads.showSending(fx.id, fx.content('Continue'))
+      fx.batch(fx.echo('Continue'))
+      expect(fx.suggestion()).toBeNull()
+      compact({ restoreSuggestion: true })
+      expect(fx.suggestion()).toBeNull()
+    })
+
+    it.each(['sending', 'hold'] as const)(
+      'restores a failed business %s while compact is pending',
+      async (kind) => {
+        const fx = await fixture()
+        const compact = fx.threads.showSending(fx.id, fx.content('/compact'))
+        if (kind === 'sending') {
+          const cancel = fx.threads.showSending(fx.id, fx.content('Continue'))
+          cancel({ restoreSuggestion: true })
+        } else {
+          fx.threads.suppressSuggestion(fx.id)(true)
+        }
+        expect(fx.suggestion()).toBe('Run targeted tests')
+        compact({ restoreSuggestion: true })
+        expect(fx.suggestion()).toBe('Run targeted tests')
+      },
+    )
+
     it('keeps a suggestion received before a compact echo', async () => {
       const fx = await fixture()
       fx.threads.showSending(fx.id, fx.content('/compact'))
