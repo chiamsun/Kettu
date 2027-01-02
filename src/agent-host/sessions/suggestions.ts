@@ -4,10 +4,17 @@ import { decideForkSuggestion } from '@shared/prompt-suggestions'
 import { randomUUID } from 'node:crypto'
 import { isExternalAgent } from '@shared/agents'
 import { limitsHoldingModel, limitLevel } from '@shared/plan-limits'
-import { type SessionView, type ConfigOption, harnessOf, type StopReason } from '@shared/thread'
+import {
+  type SessionView,
+  type ConfigOption,
+  harnessOf,
+  type StopReason,
+  type Patch,
+} from '@shared/thread'
 import type { AgentRuntime } from '../agent-manager/deps'
 import type { SideAnswerEvents, SideAnswer } from '../connection'
 import { logText } from '../localized-error'
+import { isCompactCommand } from '../context-overflow'
 import type { SessionRecord } from '../storage'
 import {
   type AgySuggestMode,
@@ -28,6 +35,7 @@ import type { Live, Turn } from './live'
 import type { SessionManagerDeps } from './deps'
 import { suggestCacheHitRatio } from './usage-values'
 import type { SideQuestions } from './side-questions'
+import { isTurnOutputPatch } from './thread-activity'
 
 /** What it needs of the session manager. */
 export interface SuggestionsHost {
@@ -262,6 +270,7 @@ export class Suggestions {
       return true
     }
     if (route === null || route === 'claude') return true
+    if (isCompactCommand(turn.content)) return true
     if (options.localOnly) return false
     // Routes below issue an extra request on the session connection, so skip them while an
     // idle-boundary proactive `/compact` is in flight.
@@ -470,6 +479,20 @@ export class Suggestions {
         model,
       }),
     )
+  }
+
+  /** New replies supersede the suggestion; replay and compaction do not. */
+  clearForReply(live: Live, patch: Patch): void {
+    if (live.replaying || !live.thread.session.suggestion) return
+    const kind =
+      patch.op === 'entry.add'
+        ? patch.entry.kind
+        : 'id' in patch
+          ? live.thread.byId[patch.id]?.kind
+          : null
+    if (kind === 'agent' && isTurnOutputPatch(live.thread, patch)) {
+      this.host.update(live, { suggestion: null })
+    }
   }
 
   /** Stops the fork asked for the session's suggestion; true when one was running. */

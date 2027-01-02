@@ -3,6 +3,7 @@
 
 import type { QueuedPrompt, UserContent } from '@shared/thread'
 import { isStopIntent } from '@shared/workflow-stop-intent'
+import { isCompactCommand } from '../context-overflow'
 import { HostError } from '../errors'
 import { t } from '../i18n'
 import { canSend } from './agent-tasks'
@@ -159,7 +160,7 @@ export async function enqueueQueuedPrompt(
       : [...queue.slice(0, insertAt), item, ...queue.slice(insertAt)]
   host.update(live, {
     queue: nextQueue,
-    ...(live.thread.session.suggestion ? { suggestion: null } : {}),
+    ...(!isCompactCommand(item.content) ? { suggestion: null } : {}),
     ...(live.thread.session.suggestionSkippedReason ? { suggestionSkippedReason: null } : {}),
     ...(clearedInterrupted ? { interrupted: null } : {}),
   })

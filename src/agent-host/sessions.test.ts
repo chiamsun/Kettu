@@ -57,6 +57,7 @@ import {
   type OwnTitles,
   type PromptBlock,
   type PromptOptions,
+  type PromptResult,
   type RequeuedMessage,
   type SessionOptions,
   type SessionTarget,
@@ -91,6 +92,8 @@ import { withMissingUpstream } from './sessions/missing-upstream'
 import { entryHolds } from './sessions/thread-activity'
 import { fallbackTitle } from './sessions/titles'
 import { opensWithCommand } from './sessions/prompt-queue'
+import type { ContextCompaction } from './sessions/context-compaction'
+import type { Live } from './sessions/live'
 import type {
   BotWorkPermissionSnapshot,
   SessionEvents,
@@ -13558,6 +13561,413 @@ describe('SessionManager remote Bot work scope and metadata (#3112)', () => {
 
     db.close()
   })
+})
+
+describe('compact suggestion persistence (#15111)', () => {
+  afterEach(() => vi.unstubAllEnvs())
+
+  const result = (text?: string): PromptResult => ({
+    stopReason: 'end_turn',
+    tokens: null,
+    models: [],
+    ...(text ? { markerSuggestion: { text, status: 'hit' as const } } : {}),
+  })
+
+  async function fixture(agentId: 'antigravity' | 'codex' = 'antigravity', route = 'marker') {
+    vi.stubEnv('KETTU_AGY_SUGGEST', route)
+    vi.stubEnv('KETTU_CODEX_SUGGEST', route)
+    const repo = path.join(dir, 'repo-compact-suggestion')
+    await mkdir(repo, { recursive: true })
+    const db = ThreadDb.open(path.join(dir, 'threads.db'), log)
+    cleanups.push(() => db.close())
+    const threads: Partial<ThreadStore> = {
+      page: async (id, before, from, images) => db.page(id, before ?? null, from, images),
+      tail: async (id, from, images) => db.tail(id, from, images),
+      load: async (id) => db.load(id),
+      write: async (id, change) => db.write(id, change),
+      origins: async (id) => db.origins(id),
+      putOrigin: async (id, origin) => db.putOrigin(id, origin),
+    }
+    let target: SessionTarget | null = null
+    let sequence = 0
+    const scripts: Array<() => Promise<PromptResult>> = []
+    const apply = (...patches: Patch[]) => target!.apply({ patches, effects: [] })
+    const reply = () =>
+      apply({
+        op: 'entry.add',
+        entry: {
+          kind: 'agent',
+          id: `answer-${++sequence}`,
+          markdown: 'Business reply',
+          streaming: false,
+          attachments: [],
+        },
+      })
+    const compact = (status: 'completed' | 'failed' | 'cancelled' = 'completed') =>
+      apply(
+        {
+          op: 'entry.add',
+          entry: { kind: 'compaction', id: `compact-${++sequence}`, status, summary: 'Summary' },
+        },
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'notice',
+            id: `notice-${++sequence}`,
+            severity: 'info',
+            title: 'Checkpoint',
+          },
+        },
+      )
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      supportsCompact: true,
+      register: (_id: string, next: SessionTarget) => {
+        target = next
+      },
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: 'compact-session', config: [] }),
+      resumeSession: async () => ({ sessionId: 'compact-session', config: [] }),
+      closeSession: async () => {},
+      prompt: async () => scripts.shift()?.() ?? result(),
+      steer: async () => 'injected' as const,
+      sampleNextMessage: vi.fn(async () => ({ text: 'Run targeted tests' })),
+      cancel: async () => {},
+    }
+    const runtime = {
+      agentId,
+      kettu: true,
+      init: {
+        version: '1.5.20',
+        capabilities: { resumeSession: true, steering: true, mcpHttp: true },
+      },
+      connection,
+    }
+    const agents = {
+      name: () => agentId,
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+    const options = {
+      agents,
+      threads,
+      settings: { promptSuggestions: true },
+      timings: { checkpointMs: 1 },
+    }
+    let { sessions } = manager({}, options)
+    await sessions.load()
+    scripts.push(async () => {
+      reply()
+      return result('Run targeted tests')
+    })
+    const { id } = await sessions.create({
+      agentId,
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Inspect the change' }],
+    })
+    const snapshot = () => sessions.snapshot(id)
+    const ready = () =>
+      vi.waitFor(async () => expect((await snapshot()).session.status).toBe('ready'))
+    await ready()
+    expect((await snapshot()).session.suggestion).toBe('Run targeted tests')
+    return {
+      id,
+      scripts,
+      apply,
+      reply,
+      compact,
+      snapshot,
+      ready,
+      db,
+      connection,
+      get sessions() {
+        return sessions
+      },
+      internals: () =>
+        sessions as unknown as { live: Map<string, Live>; compactions: ContextCompaction },
+      send: (text: string) => sessions.prompt(id, [{ type: 'text', text }]),
+      restart: async () => {
+        sessions.shutdown()
+        await sessions.flush()
+        sessions = manager({}, options).sessions
+        await sessions.load()
+        return sessions.open(id)
+      },
+    }
+  }
+
+  it.each(['antigravity', 'codex'] as const)(
+    'keeps %s suggestions through manual compact, checkpoints and restart',
+    async (agentId) => {
+      const fx = await fixture(agentId)
+      fx.scripts.push(async () => {
+        expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+        fx.compact()
+        return result()
+      })
+      await fx.send('/compact')
+      await fx.ready()
+      expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+      await fx.sessions.flush()
+      expect(fx.db.page(fx.id, null)?.session.suggestion).toBe('Run targeted tests')
+      const reopened = await fx.restart()
+      expect(reopened.session.suggestion).toBe('Run targeted tests')
+
+      fx.scripts.push(async () => {
+        expect((await fx.snapshot()).session.suggestion).toBeNull()
+        fx.reply()
+        return result('Review the new result')
+      })
+      await fx.send('Implement the follow-up')
+      await fx.ready()
+      expect((await fx.snapshot()).session.suggestion).toBe('Review the new result')
+      fx.scripts.push(async () => {
+        fx.reply()
+        return result()
+      })
+      await fx.send('Continue without another suggestion')
+      await fx.ready()
+      expect((await fx.restart()).session.suggestion ?? null).toBeNull()
+    },
+  )
+
+  it.each(['completed', 'failed', 'cancelled'] as const)(
+    'preserves the suggestion after a %s compact without business output',
+    async (status) => {
+      const fx = await fixture()
+      fx.scripts.push(async () => {
+        fx.compact(status)
+        return { ...result(), stopReason: status === 'cancelled' ? 'cancelled' : 'end_turn' }
+      })
+      await fx.send('/compact focus on the active task')
+      await fx.ready()
+      expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+      expect((await fx.snapshot()).entries.filter((entry) => entry.kind === 'compaction')).toEqual([
+        expect.objectContaining({ status }),
+      ])
+    },
+  )
+
+  it.each([undefined, 'A new next step'])(
+    'invalidates old suggestions when compact produces a business reply (%s)',
+    async (next) => {
+      const fx = await fixture()
+      fx.scripts.push(async () => {
+        fx.compact()
+        fx.reply()
+        return result(next)
+      })
+      await fx.send('/compact')
+      await fx.ready()
+      expect((await fx.snapshot()).session.suggestion).toBe(next ?? null)
+    },
+  )
+
+  it('keeps suggestions through automatic and background compaction and clears only the context skip reason', async () => {
+    const fx = await fixture()
+    const { live: lives, compactions } = fx.internals()
+    const live = lives.get(fx.id)!
+    fx.apply({
+      op: 'session.update',
+      changes: {
+        usage: { used: 90_000, size: 200_000, cost: null, tokens: null },
+        suggestionSkippedReason: 'context_limit',
+      },
+    })
+    fx.scripts.push(async () => {
+      fx.compact()
+      return result()
+    })
+    compactions.startAutoCompact(live)
+    await fx.ready()
+    expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+    expect((await fx.snapshot()).session.suggestionSkippedReason ?? null).toBeNull()
+
+    fx.scripts.push(async () => {
+      fx.compact()
+      return result()
+    })
+    const background = compactions as unknown as {
+      startBackgroundCompact(
+        live: Live,
+        trigger: 'idle',
+        label: string,
+        options: { settled(): void },
+      ): void
+    }
+    const done = new Promise<void>((resolve) => {
+      background.startBackgroundCompact(live, 'idle', 'Idle compact', { settled: resolve })
+    })
+    await done
+    fx.apply({
+      op: 'session.update',
+      changes: { usage: { used: 1_000, size: 200_000, cost: null, tokens: null } },
+    })
+    expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+    expect((await fx.snapshot()).session.suggestionSkippedReason ?? null).toBeNull()
+    await fx.sessions.flush()
+    expect((await fx.restart()).session.suggestion).toBe('Run targeted tests')
+  })
+
+  it('keeps suggestions during automatic compact steering while waiting on background work', async () => {
+    const fx = await fixture()
+    let finish!: (value: PromptResult) => void
+    fx.scripts.push(
+      () =>
+        new Promise<PromptResult>((resolve) => {
+          finish = resolve
+        }),
+    )
+    await fx.send('/compact')
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+    const { live: lives, compactions } = fx.internals()
+    const live = lives.get(fx.id)!
+    live.turn!.settledByWait = true
+    fx.apply({ op: 'session.update', changes: { waitingBackground: true } })
+    expect(await compactions.steerAutoCompact(live)).toBe('injected')
+    expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+    fx.compact()
+    finish(result())
+    await fx.ready()
+    expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+  })
+
+  it('does not sample a new Codex suggestion for a compact-only turn', async () => {
+    const fx = await fixture('codex', 'fork')
+    expect(fx.connection.sampleNextMessage).toHaveBeenCalledTimes(1)
+    fx.scripts.push(async () => {
+      fx.compact()
+      return result()
+    })
+    await fx.send('/compact')
+    await fx.ready()
+    expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+    expect(fx.connection.sampleNextMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([false, true])(
+    'retains a queued compact but clears ordinary steers (waiting=%s)',
+    async (waiting) => {
+      const fx = await fixture()
+      let finish!: (value: PromptResult) => void
+      fx.scripts.push(
+        () =>
+          new Promise<PromptResult>((resolve) => {
+            finish = resolve
+          }),
+      )
+      await fx.send('/compact')
+      await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+      const live = fx.internals().live.get(fx.id)!
+      if (waiting) {
+        live.turn!.settledByWait = true
+        fx.apply({ op: 'session.update', changes: { waitingBackground: true } })
+      }
+      const queued = await fx.sessions.queue(fx.id, [{ type: 'text', text: '/compact' }])
+      expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+      if (queued.itemId) await fx.sessions.sendNow(fx.id, queued.itemId)
+      expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+      const business = await fx.sessions.queue(fx.id, [
+        { type: 'text', text: 'Fix the next issue' },
+      ])
+      expect((await fx.snapshot()).session.suggestion).toBeNull()
+      if (business.itemId) await fx.sessions.sendNow(fx.id, business.itemId)
+      fx.reply()
+      finish(result('Inspect the follow-up'))
+      await fx.ready()
+      expect((await fx.snapshot()).session.suggestion).toBe('Inspect the follow-up')
+    },
+  )
+
+  it('clears the prior suggestion on agent switch and session clearing', async () => {
+    const fx = await fixture()
+    await fx.sessions.switchAgent({ sessionId: fx.id, agentId: 'codex', content: [] })
+    await fx.ready()
+    expect((await fx.snapshot()).session.suggestion).toBeNull()
+    await fx.sessions.flush()
+    expect(fx.db.page(fx.id, null)?.session.suggestion ?? null).toBeNull()
+    fx.scripts.push(async () => result('Another next step'))
+    await fx.send('Continue')
+    await fx.ready()
+    expect((await fx.snapshot()).session.suggestion).toBe('Another next step')
+    await fx.send('/clear')
+    await fx.ready()
+    expect((await fx.snapshot()).session.suggestion).toBeNull()
+    expect((await fx.restart()).session.suggestion ?? null).toBeNull()
+  })
+
+  it('ignores replayed replies but invalidates suggestions when a fresh reply streams', async () => {
+    const fx = await fixture()
+    const live = fx.internals().live.get(fx.id)!
+    live.replaying = true
+    fx.reply()
+    live.replaying = false
+    expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+    fx.scripts.push(async () => {
+      fx.compact()
+      fx.apply({
+        op: 'entry.add',
+        entry: {
+          kind: 'agent',
+          id: 'streamed-answer',
+          markdown: '',
+          attachments: [],
+          streaming: true,
+        },
+      })
+      expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+      fx.apply({ op: 'entry.appendText', id: 'streamed-answer', text: 'A new business reply' })
+      expect((await fx.snapshot()).session.suggestion).toBeNull()
+      return result('Check the streamed result')
+    })
+    await fx.send('/compact')
+    await fx.ready()
+    expect((await fx.snapshot()).session.suggestion).toBe('Check the streamed result')
+  })
+
+  it('keeps the suggestion when the compact request rejects', async () => {
+    const fx = await fixture()
+    fx.scripts.push(async () => {
+      fx.compact('failed')
+      throw new Error('Deliberate compact failure')
+    })
+    await fx.send('/compact')
+    await fx.ready()
+    expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+    expect((await fx.restart()).session.suggestion).toBe('Run targeted tests')
+  })
+
+  it.each(['failed', 'cancelled'] as const)(
+    'preserves suggestions and settles background compact on %s',
+    async (status) => {
+      const fx = await fixture()
+      const { live: lives, compactions } = fx.internals()
+      const live = lives.get(fx.id)!
+      fx.scripts.push(async () => {
+        fx.compact(status)
+        return { ...result(), stopReason: status === 'cancelled' ? 'cancelled' : 'end_turn' }
+      })
+      const background = compactions as unknown as {
+        startBackgroundCompact(
+          live: Live,
+          trigger: 'idle',
+          label: string,
+          options: { settled(): void },
+        ): void
+      }
+      await new Promise<void>((resolve) => {
+        background.startBackgroundCompact(live, 'idle', 'Idle compact', { settled: resolve })
+      })
+      expect(live.proactiveCompact).toBeNull()
+      expect(live.backgroundCompactInFlight).toBe(0)
+      expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+    },
+  )
 })
 
 describe('Antigravity built-in plan and hidden-marker next-message route (#3185)', () => {

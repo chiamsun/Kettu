@@ -59,6 +59,7 @@ export type StoredSession = Pick<
   lastRequest: LastRequest | null
   /** Cumulative prompt cache totals for the latest turn, preserved across restarts. */
   turnCache?: TurnCacheTotals | null
+  suggestion?: string | null
   /** 会话最新观测到的 Swarm 协同快照（仅存在时写入，保持历史旧会话完全兼容）。 */
   swarm?: SwarmSnapshot | null
 }
@@ -110,6 +111,7 @@ export function storedSession(
     speed: view.speed ?? null,
     lastRequest,
     turnCache: view.turnCache ?? null,
+    ...(view.suggestion ? { suggestion: view.suggestion } : {}),
     ...(view.swarm ? { swarm: view.swarm } : {}),
   }
 }
@@ -126,6 +128,7 @@ export function changesStored(changes: Partial<SessionView>): boolean {
     'sideChat' in changes ||
     'speed' in changes ||
     'turnCache' in changes ||
+    'suggestion' in changes ||
     // An in-flight request (`output === null`) is not persisted until it finishes.
     ('lastRequest' in changes && changes.lastRequest?.output !== null) ||
     // A read that starts or fails keeps the breakdown it had.
@@ -289,6 +292,7 @@ export function parseStoredSession(value: unknown): StoredSession | null {
     speed: isOutputSpeed(value.speed) ? value.speed : null,
     lastRequest: isCompletedLastRequest(value.lastRequest) ? value.lastRequest : null,
     turnCache: isTurnCacheTotals(value.turnCache) ? value.turnCache : null,
+    ...(typeof value.suggestion === 'string' ? { suggestion: value.suggestion } : {}),
     ...(swarm ? { swarm } : {}),
   }
 }

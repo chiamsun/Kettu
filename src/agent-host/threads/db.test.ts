@@ -31,6 +31,7 @@ import {
   LEFT_KINDS,
   PAGE_ENTRIES,
   PAGE_LIMIT,
+  parseStoredSession,
   storedBlobs,
   storedSession,
   type PositionedEntry,
@@ -397,6 +398,36 @@ describe('the thread database', () => {
     expect(db.page('s1', null)!.session).toEqual(session)
     db.close()
   })
+
+  it('stores and clears next-message suggestions across database reopen (#15111)', () => {
+    const file = tempFile()
+    const db = open(file)
+    expect(changesStored({ suggestion: 'Run tests' })).toBe(true)
+    expect(changesStored({ suggestion: null })).toBe(true)
+    db.write('s1', { head, entries: [], session: storedSession(view({ suggestion: 'Run tests' })) })
+    db.close()
+    const reopened = open(file)
+    try {
+      expect(reopened.page('s1', null)?.session.suggestion).toBe('Run tests')
+      reopened.write('s1', {
+        head,
+        entries: [],
+        session: storedSession(view({ suggestion: null })),
+      })
+      expect(reopened.load('s1')?.session.suggestion ?? null).toBeNull()
+    } finally {
+      reopened.close()
+    }
+  })
+
+  it.each([undefined, null, 42, {}, []])(
+    'drops absent or malformed stored suggestions (%j)',
+    (suggestion) => {
+      const parsed = parseStoredSession({ ...EMPTY_SESSION, suggestion })
+      expect(parsed).not.toBeNull()
+      expect(parsed?.suggestion).toBeUndefined()
+    },
+  )
 
   it('keeps the last context breakdown with the session view across a reopen', () => {
     const file = tempFile()

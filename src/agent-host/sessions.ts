@@ -5743,6 +5743,7 @@ export class SessionManager {
       return false
     }
     const normalized = compactToolDiffPatch(live.thread, patch)
+    this.suggestions.clearForReply(live, normalized)
     if (
       normalized.op === 'entry.add' &&
       !live.replaying &&
@@ -15640,6 +15641,7 @@ export class SessionManager {
         ),
         commands,
         usage: clearCost ? { ...usage, cost: null } : usage,
+        suggestion: stored.session?.suggestion ?? null,
         subagent: isSubagent ? (subagent ?? live.thread.session.subagent) : null,
         ...(swarm ? { swarm } : {}),
         ...storedContext(context),
@@ -19160,7 +19162,7 @@ export class SessionManager {
         turnStartedAt: now,
         turnStartUsed: knownUsed(live.thread.session.usage),
         updatedAt: now,
-        ...(live.thread.session.suggestion ? { suggestion: null } : {}),
+        ...(!isCompactCommand(resolved.shown) ? { suggestion: null } : {}),
         ...(live.thread.session.suggestionSkippedReason ? { suggestionSkippedReason: null } : {}),
       })
       if (live.turn && !live.turn.ended) {
@@ -19602,7 +19604,7 @@ export class SessionManager {
         this.update(live, {
           queue: rest,
           ...(rest.length === 0 ? { queuePaused: false } : {}),
-          ...(live.thread.session.suggestion ? { suggestion: null } : {}),
+          ...(!isCompactCommand(resolved.shown) ? { suggestion: null } : {}),
           ...(live.thread.session.suggestionSkippedReason ? { suggestionSkippedReason: null } : {}),
           ...(fromWaiting
             ? {
@@ -20025,8 +20027,8 @@ export class SessionManager {
       turnStartUsed: knownUsed(live.thread.session.usage),
       error: null,
       updatedAt: now,
-      // Always clear explicitly so replicas that held a suggestion or drop notice drop it.
-      suggestion: null,
+      // Compaction alone does not supersede the last business reply.
+      ...(!isCompactCommand(content) ? { suggestion: null } : {}),
       cacheDrop: null,
       modelWait: null,
       ...(live.thread.session.rewound ? { rewound: null } : {}),

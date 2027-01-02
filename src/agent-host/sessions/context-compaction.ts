@@ -525,7 +525,6 @@ export class ContextCompaction {
       turnStartedAt: now,
       turnStartUsed: knownUsed(live.thread.session.usage),
       updatedAt: now,
-      ...(live.thread.session.suggestion ? { suggestion: null } : {}),
       ...(live.thread.session.suggestionSkippedReason ? { suggestionSkippedReason: null } : {}),
     })
     this.host.persist(live)
