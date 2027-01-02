@@ -43,8 +43,9 @@ import { tempFolder } from '../testing/temp'
 import { cursorAuthWatchTargets } from '../vendor-usage/cursor'
 import { claudeAuthWatchTargets } from './claude-auth-sync'
 import { codebuddyAuthWatchTargets, openCodeConnectedAccountsKey } from './harness-auth-sync'
-import type { UsageLimits } from './limits'
+import type { UsageLimits, UsageLimitsHost } from './limits'
 import type { Slot } from './slot'
+import * as timings from './timings'
 
 const BASE_CAPS: AgentInit['capabilities'] = {
   loadSession: true,
@@ -383,6 +384,201 @@ describe('Batch 2 harness auth and config sync', () => {
     vi.restoreAllMocks()
   })
 
+  async function readyAntigravity(own = true) {
+    const workDir = path.join(await tempFolder('kettu-agy-observer-'), 'work')
+    const added = {
+      id: 'antigravity~work' as const,
+      name: 'Work',
+      configDir: workDir,
+      created: true,
+    }
+    const h = await createProcessHarness({
+      def: ANTIGRAVITY,
+      version: '1.5.32',
+      runProgram: vi.fn().mockRejectedValue(new Error('unexpected usage probe')),
+      addedAgents: own ? [added] : [],
+      createConnection: () =>
+        ({
+          closed: new Promise<void>(() => {}),
+          isClosed: false,
+          initialize: async () => ({
+            name: 'Antigravity',
+            version: '1.5.32',
+            capabilities: BASE_CAPS,
+            authMethods: [],
+            raw: {},
+          }),
+          close: () => {},
+        }) as unknown as AgentConnection,
+    })
+    track(h.agents)
+    const home = own ? workDir : h.root
+    await writeAgyTokenFile(
+      home,
+      JSON.stringify({
+        token: {
+          access_token: 'fake-access',
+          refresh_token: 'fake-refresh',
+          expiry: '2099-01-01T00:00:00Z',
+        },
+        auth_method: 'oauth-personal',
+        id_token_email: 'work@example.com',
+      }),
+    )
+    await h.agents.list()
+    const id = own ? added.id : 'antigravity'
+    const slot = (h.agents as unknown as { slot(id: string): Slot }).slot(id)
+    const limits = (h.agents as unknown as { usageLimits: UsageLimits }).usageLimits
+    const sync = vi.spyOn(limits, 'syncAntigravityIdentity')
+    const reads = vi.spyOn(limits, 'readSignInMethod')
+    const runtime = await h.agents.ensureReady(id)
+    await Promise.all(sync.mock.results.map((result) => result.value))
+    await Promise.all(reads.mock.results.map((result) => result.value))
+    expect(slot.starting).toBeNull()
+    expect(slot.runtime).toBe(runtime)
+    return { ...h, slot, limits, runtime, home, added, reads, sync }
+  }
+
+  it.each(['detect', 'config', 'account', 'hidden'] as const)(
+    'releases Antigravity when %s observes deletion first',
+    async (observer) => {
+      const h = await readyAntigravity()
+      const release = vi.spyOn(h.limits, 'releaseAfterAntigravitySwitch')
+      h.reads.mockClear()
+      await rm(antigravityTokenFile(h.home, h.platform), { force: true })
+      if (observer === 'detect') await h.agents.check(h.slot.id)
+      if (observer === 'config') {
+        const previous = makeSettings({ antigravity: { enabled: true } }, [h.added])
+        await h.agents.settingsChanged(previous, {
+          ...previous,
+          addedAgents: [{ ...h.added, sharedConfig: true }],
+        })
+      }
+      if (observer === 'account') {
+        vi.spyOn(h.limits, 'refreshLimits').mockResolvedValue()
+        const manager = h.agents as unknown as { setAccount: UsageLimitsHost['setAccount'] }
+        manager.setAccount(h.slot, { kind: 'account', label: 'Updated', email: null })
+      }
+      if (observer === 'hidden') {
+        Object.assign(h.runtime.connection, {
+          newSession: async () => {
+            h.slot.agyStateEpoch++
+            return { sessionId: 'hidden-options', config: [] }
+          },
+          removeHidden: async () => {},
+        })
+        const manager = h.agents as unknown as {
+          readInHiddenSession: UsageLimitsHost['readInHiddenSession']
+        }
+        await manager.readInHiddenSession(h.slot, h.runtime, () => {}, undefined)
+      }
+      await Promise.all(h.reads.mock.results.map((result) => result.value))
+      expect(h.reads).toHaveBeenCalledWith(h.slot)
+      expect(h.stops()).toBe(1)
+      expect(h.slot.runtime).toBeNull()
+      expect(h.slot.signIn).toBe('required')
+      expect(release).toHaveBeenCalledTimes(1)
+      await h.agents.list()
+      await h.agents.refreshLimits(h.slot.id)
+      expect(h.stops()).toBe(1)
+      expect(h.launches()).toBe(1)
+      expect(release).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it('releases Antigravity in the deferred shared-home observer', async () => {
+    const h = await readyAntigravity(false)
+    h.agents.hooks.busySessions = () => 1
+    h.slot.agyUsesFileStorage = false
+    h.slot.limitsReadAt = 0
+    h.slot.limitsDeferredAfterAcpUntil = Date.now() + 60_000
+    expect(h.limits.antigravityHome(h.slot).ownHome).toBeNull()
+    expect(h.limits.shouldDeferAntigravityUsage(h.slot)).toBe(true)
+    h.sync.mockImplementationOnce(async () => {
+      h.slot.signIn = 'required'
+      return { method: null, accountSwitched: true }
+    })
+    const release = vi.spyOn(h.limits, 'releaseAfterAntigravitySwitch')
+    await h.agents.refreshLimits(h.slot.id)
+    expect(release).toHaveBeenCalledTimes(1)
+    expect(h.stops()).toBe(1)
+    expect(h.slot.runtime).toBeNull()
+    expect(h.slot.limitsDeferred).toBe(false)
+    expect(h.launches()).toBe(1)
+  })
+
+  it('releases the observed idle Antigravity runtime after startup settles', async () => {
+    const h = await readyAntigravity()
+    await h.agents.stop(h.slot.id)
+    const changed = Promise.withResolvers<{ method: string; accountSwitched: boolean }>()
+    h.sync.mockReturnValueOnce(changed.promise)
+    const release = vi.spyOn(h.limits, 'releaseAfterAntigravitySwitch')
+    h.reads.mockClear()
+    const runtime = await h.agents.ensureReady(h.slot.id)
+    expect(h.slot.starting).toBeNull()
+    expect(h.slot.runtime).toBe(runtime)
+    changed.resolve({ method: 'oauth-personal', accountSwitched: true })
+    await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(1))
+    await Promise.all(release.mock.results.map((result) => result.value))
+    expect(h.stops()).toBe(2)
+    expect(h.slot.runtime).toBeNull()
+    expect(h.launches()).toBe(2)
+  })
+
+  it('releases Antigravity after a pending startup without waiting on itself', async () => {
+    const h = await readyAntigravity()
+    const startup = Promise.withResolvers<typeof h.runtime>()
+    const release = vi.spyOn(h.limits, 'releaseAfterAntigravitySwitch')
+    h.slot.starting = startup.promise
+    try {
+      await rm(antigravityTokenFile(h.home, h.platform), { force: true })
+      await h.limits.readSignInMethod(h.slot)
+      expect(release).not.toHaveBeenCalled()
+      expect(h.stops()).toBe(0)
+      h.slot.starting = null
+      startup.resolve(h.runtime)
+      await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(1))
+      await Promise.all(release.mock.results.map((result) => result.value))
+      expect(h.slot.runtime).toBeNull()
+      expect(h.stops()).toBe(1)
+    } finally {
+      h.slot.starting = null
+      startup.resolve(h.runtime)
+    }
+  })
+
+  it.each(['required', 'cooldown', 'deferred'] as const)(
+    'releases Antigravity then stops disabled limits work (%s)',
+    async (observer) => {
+      const h = await readyAntigravity(observer !== 'deferred')
+      const host = (h.limits as unknown as { host: UsageLimitsHost }).host
+      const disabled = vi.spyOn(host, 'isDisabled').mockReturnValue(false)
+      const openings = vi.spyOn(host, 'afterOpenings').mockResolvedValue()
+      h.slot.signIn = observer === 'required' ? 'required' : 'signed-in'
+      h.slot.limitsReadAt = observer === 'cooldown' ? Date.now() : 0
+      if (observer === 'deferred') {
+        h.agents.hooks.busySessions = () => 1
+        h.slot.agyUsesFileStorage = false
+        h.slot.limitsDeferredAfterAcpUntil = Date.now() + 60_000
+        expect(h.limits.shouldDeferAntigravityUsage(h.slot)).toBe(true)
+      }
+      h.sync.mockImplementationOnce(async () => {
+        h.slot.signIn = 'signed-in'
+        return { method: 'oauth-personal', accountSwitched: true }
+      })
+      const release = vi
+        .spyOn(h.limits, 'releaseAfterAntigravitySwitch')
+        .mockImplementation(async () => {
+          h.slot.limitsReadAt = 0
+          disabled.mockReturnValue(true)
+        })
+      await h.agents.refreshLimits(h.slot.id)
+      expect(release).toHaveBeenCalledTimes(1)
+      expect(openings).not.toHaveBeenCalled()
+      expect(h.slot.limitsDeferred).toBe(false)
+    },
+  )
+
   it('syncs Claude Code gateway add/remove via list(), terminalConfigChanged, and non-forced refreshLimits, lifting credentialExpired on change', async () => {
     const h = await createHostedClaudeHarness()
     track(h.agents)
@@ -486,7 +682,12 @@ describe('Batch 2 harness auth and config sync', () => {
     expect(h.agents.status('claude-code').limits[0]?.usedPercent).toBe(34)
   })
 
-  it.each([0, 1])('heals isolated Antigravity (%i)', async (active) => {
+  it.each([
+    { active: 0, observer: 'limits' },
+    { active: 1, observer: 'limits' },
+    { active: 0, observer: 'list' },
+    { active: 1, observer: 'list' },
+  ])('heals isolated Antigravity ($observer, $active)', async ({ active, observer }) => {
     let liveCount = 0
     const workDir = path.join(await tempFolder('kettu-agy-own-'), 'work')
     const h = await createProcessHarness({
@@ -564,16 +765,19 @@ describe('Batch 2 harness auth and config sync', () => {
     expect(h.agents.status('antigravity~work').credentialExpired).toBeUndefined()
     expect(h.stops()).toBe(1)
 
-    // Limits observe deletion before list(); only an active user session keeps its process.
-    await h.agents.ensureReady('antigravity~work')
     const slot = (h.agents as unknown as { slot(id: string): Slot }).slot('antigravity~work')
     const limits = (h.agents as unknown as { usageLimits: UsageLimits }).usageLimits
-    await limits.syncAntigravityIdentity(slot)
+    const startupSync = vi.spyOn(limits, 'syncAntigravityIdentity')
+    const startupRead = vi.spyOn(limits, 'readSignInMethod')
+    await h.agents.ensureReady('antigravity~work')
+    await Promise.all(startupSync.mock.results.map((result) => result.value))
+    await Promise.all(startupRead.mock.results.map((result) => result.value))
     const release = vi.spyOn(limits, 'releaseAfterAntigravitySwitch')
     slot.limitsReadAt = Date.now()
     liveCount = active
     await rm(antigravityTokenFile(workDir, h.platform), { force: true })
-    await h.agents.refreshLimits('antigravity~work')
+    if (observer === 'limits') await h.agents.refreshLimits('antigravity~work')
+    else await h.agents.list()
     expect(h.stops()).toBe(active ? 1 : 2)
     expect(Boolean(slot.runtime)).toBe(active === 1)
     await h.agents.list()
@@ -662,6 +866,71 @@ describe('Batch 2 harness auth and config sync', () => {
         expect(release).toHaveBeenCalledTimes(1)
       } finally {
         cleanup.resolve()
+      }
+    },
+  )
+
+  it.each([true, false])(
+    'scopes Antigravity cleanup after options removal (%s)',
+    async (scoped) => {
+      const workDir = path.join(await tempFolder('kettu-agy-removal-'), 'work')
+      const h = await createProcessHarness({
+        def: ANTIGRAVITY,
+        version: '1.5.32',
+        runProgram: vi.fn().mockRejectedValue(new Error('unexpected usage probe')),
+        addedAgents: [{ id: 'antigravity~work', name: 'Work', configDir: workDir, created: true }],
+        createConnection: () =>
+          ({
+            closed: new Promise<void>(() => {}),
+            isClosed: false,
+            initialize: async () => ({
+              name: 'Antigravity',
+              version: '1.5.32',
+              capabilities: BASE_CAPS,
+              authMethods: [],
+              raw: {},
+            }),
+            close: () => {},
+          }) as unknown as AgentConnection,
+      })
+      track(h.agents)
+      const slot = (h.agents as unknown as { slot(id: string): Slot }).slot('antigravity~work')
+      const limits = (h.agents as unknown as { usageLimits: UsageLimits }).usageLimits
+      vi.spyOn(limits, 'syncAntigravityIdentity').mockResolvedValue({
+        method: 'oauth-personal',
+        accountSwitched: false,
+      })
+      const observed = await h.agents.ensureReady('antigravity~work')
+      const removal = Promise.withResolvers<void>()
+      const waited = vi.spyOn(timings, 'settledWithin').mockImplementationOnce((promise) => promise)
+      slot.optionsRemoval = removal.promise
+      const pending = scoped
+        ? limits.releaseAfterAntigravitySwitch(slot, observed)
+        : limits.releaseAfterAntigravitySwitch(slot)
+      try {
+        await vi.waitFor(() =>
+          expect(waited).toHaveBeenCalledWith(removal.promise, timings.REMOVAL_WAIT_MS),
+        )
+        expect(slot.runtime).toBe(observed)
+        expect(slot.starting).toBeNull()
+        expect(h.stops()).toBe(0)
+
+        await slot.launched!.stop({ quitting: false })
+        expect(slot.runtime).toBeNull()
+        const replacement = await h.agents.ensureReady('antigravity~work')
+        expect(slot.runtime).toBe(replacement)
+        expect(h.stops()).toBe(1)
+        expect(h.launches()).toBe(2)
+        expect(h.agents.hooks.liveSessions(slot.id)).toBe(0)
+        removal.resolve()
+        await pending
+
+        expect(slot.runtime).toBe(scoped ? replacement : null)
+        expect(h.stops()).toBe(scoped ? 1 : 2)
+      } finally {
+        removal.resolve()
+        slot.optionsRemoval = null
+        await pending
       }
     },
   )

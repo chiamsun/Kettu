@@ -179,7 +179,7 @@ export interface UsageLimitsHost {
   startEnv(slot: Slot): Env
   driver(slot: Slot): AgentDriver
   sessionsChanged(agentId: AgentId): void
-  stopProcess(slot: Slot): Promise<void>
+  stopProcess(slot: Slot, runtime?: AgentRuntime): Promise<void>
   setAccount(slot: Slot, account: AgentAccount, options?: { skipClaudeProfile?: boolean }): void
   syncClaudeConfiguredAccount(
     slot: Slot,
@@ -301,8 +301,8 @@ export class UsageLimits {
       await this.host.syncClaudeConfiguredAccount(slot)
     }
     if (slot.def.id === 'antigravity' && slot.signIn === 'required') {
-      const sync = await this.syncAntigravityIdentity(slot)
-      if (sync.accountSwitched) await this.releaseAfterAntigravitySwitch(slot)
+      await this.readSignInMethod(slot)
+      if (this.host.stopped() || !this.host.has(agentId) || this.host.isDisabled(agentId)) return
     }
     if (slot.def.id === 'codex' && !slot.limitsRun && (await this.prepareCodexRead(slot))) return
     if (!force && slot.signIn === 'required') {
@@ -342,8 +342,8 @@ export class UsageLimits {
     if (inCooldown && slot.def.id === 'antigravity') {
       // Check read-only local files/logs before honoring the cooldown so an external `agy` account
       // switch invalidates cached limits immediately without spawning `agy` when unchanged.
-      const sync = await this.syncAntigravityIdentity(slot)
-      if (sync.accountSwitched) await this.releaseAfterAntigravitySwitch(slot)
+      await this.readSignInMethod(slot)
+      if (this.host.stopped() || !this.host.has(agentId) || this.host.isDisabled(agentId)) return
       if (slot.limitsRun) return slot.limitsRun
       if (slot.signIn === 'required') {
         this.clearAntigravityLimitsDeferred(slot)
@@ -364,8 +364,8 @@ export class UsageLimits {
     }
     if (!force && this.shouldDeferAntigravityUsage(slot)) {
       if (!inCooldown && slot.def.id === 'antigravity' && !this.host.ownHome(slot)) {
-        const sync = await this.syncAntigravityIdentity(slot)
-        if (sync.accountSwitched) await this.releaseAfterAntigravitySwitch(slot)
+        await this.readSignInMethod(slot)
+        if (this.host.stopped() || !this.host.has(agentId) || this.host.isDisabled(agentId)) return
         if (slot.limitsRun) return slot.limitsRun
         if (slot.signIn === 'required' || this.antigravityHasNoPlan(slot)) {
           this.clearAntigravityLimitsDeferred(slot)
@@ -1542,7 +1542,7 @@ export class UsageLimits {
         })
       ) {
         this.host.signedIn(slot.id)
-        await this.syncAntigravityIdentity(slot)
+        await this.readSignInMethod(slot)
       }
     } catch (error) {
       if (
@@ -1911,8 +1911,7 @@ export class UsageLimits {
   }
 
   /**
-   * Releases idle sessions and stops a stale idle Antigravity control process after an account
-   * switch so the next plan probe spawns a fresh process with the new credentials. An observed
+   * Releases idle sessions and their stale Antigravity process after an account switch. An observed
    * runtime restricts the stop after session cleanup to that process, leaving replacements alone.
    */
   async releaseAfterAntigravitySwitch(slot: Slot, runtime?: AgentRuntime): Promise<void> {
@@ -1921,7 +1920,7 @@ export class UsageLimits {
     if (runtime && slot.runtime !== runtime) return
     // Only count user sessions: hidden sessions run on the old account.
     if (slot.runtime && this.host.hooks().liveSessions(slot.id) === 0) {
-      await this.host.stopProcess(slot)
+      await this.host.stopProcess(slot, runtime)
     }
   }
 
@@ -2008,7 +2007,7 @@ export class UsageLimits {
         limitsAuthoritative: options?.limitsAuthoritative === true,
       })
       if (read === null) return false
-      await this.syncAntigravityIdentity(slot)
+      await this.readSignInMethod(slot)
       return true
     } catch (error) {
       if (error instanceof AgentRequestError && error.kind === 'auth_required') {
@@ -2095,12 +2094,22 @@ export class UsageLimits {
     return email !== null && known !== null && !sameEmail(known, email) ? email : null
   }
 
-  /**
-   * The method a `sharesSignIn` agent is signed in with, its own files read again; it may have
-   * changed outside Kettu, in its terminal sign-in or its app.
-   */
+  /** Reads external identity changes and releases their idle runtime after startup settles. */
   async readSignInMethod(slot: Slot): Promise<string | null> {
-    return (await this.syncAntigravityIdentity(slot)).method
+    const runtime = slot.runtime
+    const sync = await this.syncAntigravityIdentity(slot)
+    if (sync.accountSwitched && slot.runtime === runtime) {
+      const release = () =>
+        slot.runtime === runtime
+          ? this.releaseAfterAntigravitySwitch(slot, runtime ?? undefined)
+          : undefined
+      if (slot.starting) {
+        void slot.starting.then(release, release).catch((error: unknown) => {
+          this.host.deps.diagnostics.log('warn', agentError(error).message)
+        })
+      } else await release()
+    }
+    return sync.method
   }
 
   async syncAntigravityIdentity(

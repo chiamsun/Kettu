@@ -541,7 +541,7 @@ export class AgentManager {
       startEnv: (slot) => this.startEnv(slot),
       driver: (slot) => this.driver(slot),
       sessionsChanged: (agentId) => this.sessionsChanged(agentId),
-      stopProcess: (slot) => this.stopProcess(slot),
+      stopProcess: (slot, runtime) => this.stopProcess(slot, runtime),
       setAccount: (slot, account, options) => this.setAccount(slot, account, options),
       syncClaudeConfiguredAccount: (slot, options) =>
         this.syncClaudeConfiguredAccount(slot, options),
@@ -1233,14 +1233,7 @@ export class AgentManager {
           this.syncCodexLocalAccount(slot, { reconcileRuntime: true, ignoreHidden: true }),
         )
       } else if (slot.def.id === 'antigravity') {
-        configuredChecks.push(
-          this.usageLimits.syncAntigravityIdentity(slot).then((sync) => {
-            if (sync.accountSwitched) {
-              return this.usageLimits.releaseAfterAntigravitySwitch(slot)
-            }
-            return undefined
-          }),
-        )
+        configuredChecks.push(this.usageLimits.readSignInMethod(slot))
       } else if (slot.def.id === 'glm') {
         configuredChecks.push(this.readGlmSignIn(slot).catch(() => {}))
       }
@@ -2038,17 +2031,11 @@ export class AgentManager {
             throw new AgentRequestError('closed', 'The agent connection closed')
           }
           // Stopping waits for slot.starting, so keep this outside the startup promise.
-          void this.usageLimits
-            .syncAntigravityIdentity(slot)
-            .then(async (sync) => {
-              if (!sync.accountSwitched) return
-              await slot.starting?.catch(() => {})
-              if (slot.runtime !== runtime) return
-              await this.usageLimits.releaseAfterAntigravitySwitch(slot, runtime)
-            })
-            .catch((error: unknown) => {
+          if (slot.def.id === 'antigravity') {
+            void this.usageLimits.readSignInMethod(slot).catch((error: unknown) => {
               diagnostics.log('warn', [slot.name, agentError(error).message].join(': '))
             })
+          }
           await this.configWatch.recordStartupInitOptions(slot, runtime)
           diagnostics.event(agentId, 'ready', init.version ?? undefined)
           this.emit(slot)
@@ -5281,7 +5268,7 @@ export class AgentManager {
    * Stops the agent's process, after a start in progress settles. A quit does not wait for a
    * start that has launched its process, up to 30 s of `initialize`: it stops that process now.
    */
-  private async stopProcess(slot: Slot): Promise<void> {
+  private async stopProcess(slot: Slot, runtime?: AgentRuntime): Promise<void> {
     for (const timer of [slot.idleTimer, slot.progressTimer]) {
       if (timer) clearTimeout(timer)
     }
@@ -5295,7 +5282,7 @@ export class AgentManager {
     // waited for, not a `session/new` still unanswered, whose late answer is removed anyway.
     if (slot.optionsRemoval) await settledWithin(slot.optionsRemoval, REMOVAL_WAIT_MS)
     const launched = slot.launched
-    if (!launched) return
+    if (!launched || (runtime && slot.runtime !== runtime)) return
     slot.intentionalStop = true
     slot.state = 'stopping'
     this.emit(slot)
@@ -6930,7 +6917,7 @@ export class AgentManager {
         }
 
         if (isAgy && slot.agyStateEpoch !== epochBefore && slot.signIn !== 'required') {
-          await this.usageLimits.syncAntigravityIdentity(slot)
+          await this.usageLimits.readSignInMethod(slot)
           if (
             slot.limits.size === 0 &&
             !slot.limitsRun &&
