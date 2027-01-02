@@ -57,6 +57,8 @@ export interface PublishedStore {
   /** Why the host could not be asked; what it answered before stays. */
   error: string | null
   loading: boolean
+  /** The current account's first listings and drafts read succeeded or failed. */
+  settled: boolean
   /** Asks whether the tab shows. */
   loadAccount(): Promise<void>
   /** Reads the account, its listings and the drafts. */
@@ -85,7 +87,7 @@ export function createPublishedStore(request: HostRequest): PublishedStoreHook {
         // Invalidate any in-flight load started before this account transition so its stale
         // response cannot repopulate `published` or revert `account`.
         if (latestLoad < id) latestLoad = id
-        set({ account, published: null, error: null, loading: false })
+        set({ account, published: null, error: null, loading: false, settled: false })
         return
       }
       set({ account })
@@ -96,6 +98,7 @@ export function createPublishedStore(request: HostRequest): PublishedStoreHook {
       published: null,
       error: null,
       loading: false,
+      settled: false,
       async loadAccount() {
         const id = ++seq
         latestAccount = id
@@ -125,14 +128,14 @@ export function createPublishedStore(request: HostRequest): PublishedStoreHook {
             return
           }
           noticeRefused(get().published, published)
-          set({ published, account: published.account, loading: false })
+          set({ published, account: published.account, loading: false, settled: true })
         } catch (error) {
           if (id !== latestLoad) return
           if (latestResolvedAccount > id && get().account === null) {
             set({ loading: false })
             return
           }
-          set({ error: errorMessage(error), loading: false })
+          set({ error: errorMessage(error), loading: false, settled: true })
         }
       },
     }

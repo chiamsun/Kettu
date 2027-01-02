@@ -154,6 +154,7 @@ export function usePublishReview(
   const scope = useHostScope()
   const store = usePublishedStore()
   const published = store((s) => s.published)
+  const draftsSettled = store((s) => s.settled)
   const publishedAccount = store((s) => s.account)
   const account = useAccountStore((s) => s.status)
   const id = flow.id
@@ -537,6 +538,7 @@ export function usePublishReview(
         },
         edits: stamped(edits),
       })
+      .then(() => store.getState().load())
       .catch(() => {})
   }
   // The flow holds the newest while it is open; a save can end after it closed.
@@ -1004,7 +1006,8 @@ export function usePublishReview(
       })
     : { blocking: [], suggested: [] }
   const handleIssue = ask?.publisher ? !HANDLE.test(handle.trim()) : false
-  const ready = ask !== null && left.blocking.length === 0 && !checking && writing === null
+  const ready =
+    draftsSettled && ask !== null && left.blocking.length === 0 && !checking && writing === null
 
   /** What changed of an existing listing's text, which is saved before its new version. */
   const listingChange = (): ListingChange | null => {
