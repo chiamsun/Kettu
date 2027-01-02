@@ -125,7 +125,7 @@ import {
   readStandaloneCliLimits,
   usesStandaloneCliLimitsProbe,
 } from './auth-refresh'
-import { askLive, canAskLive, reconcileAntigravityIdentity } from './antigravity-live'
+import { askLive, canAskLive, reconcileIdentity } from './antigravity-live'
 import type { ClaudeConfiguredSyncOptions, ClaudeConfiguredSyncResult } from './claude-auth-sync'
 import { prepareCodexLimitsRead } from './codex-auth-sync'
 import {
@@ -1302,8 +1302,7 @@ export class UsageLimits {
     }
     if (!versionAtLeast(version, ANTIGRAVITY_USAGE_VERSION)) return
 
-    const beforeSync = await reconcileAntigravityIdentity(this, slot, slot.agyPlanNeedsRefresh)
-    let method = beforeSync.method
+    let { method } = await reconcileIdentity(this, slot, () => slot.agyPlanNeedsRefresh)
     // Isolated probe accounts (added accounts and file-backed default accounts) run `agy usage --json`
     // in a probe home without `conversations/`, avoiding races with active ACP sessions. Keyring-backed
     // default accounts prefer in-process ACP `/usage` on agy 1.5.31+ while busy, or defer.
@@ -1455,7 +1454,7 @@ export class UsageLimits {
     // `agy -p "/usage"` authenticates with the active keyring/file token and writes the observed
     // email into a fresh CLI log. An account found changed only now may have changed after the read
     // began, so its numbers are read again.
-    if ((await reconcileAntigravityIdentity(this, slot)).accountSwitched) {
+    if ((await reconcileIdentity(this, slot)).accountSwitched) {
       slot.agyOptionsAllowShrink = true
     }
     if (readForOther(slot, epoch)) return
@@ -2078,7 +2077,7 @@ export class UsageLimits {
       ])
       clearTimeout(timer)
     }
-    const { accountSwitched } = await reconcileAntigravityIdentity(this, slot)
+    const { accountSwitched } = await reconcileIdentity(this, slot)
     if (accountSwitched) {
       this.refreshLimits(agentId).catch(() => {})
     }
@@ -2097,7 +2096,7 @@ export class UsageLimits {
    * changed outside Kettu, in its terminal sign-in or its app.
    */
   async readSignInMethod(slot: Slot): Promise<string | null> {
-    return (await reconcileAntigravityIdentity(this, slot)).method
+    return (await reconcileIdentity(this, slot)).method
   }
 
   async syncAntigravityIdentity(

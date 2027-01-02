@@ -42,7 +42,7 @@ import { TextRing } from '../ring'
 import { EnvironmentService } from '../shell-env'
 import { tempFolder } from '../testing/temp'
 import { cursorAuthWatchTargets } from '../vendor-usage/cursor'
-import { reconcileAntigravityIdentity } from './antigravity-live'
+import { reconcileIdentity } from './antigravity-live'
 import { claudeAuthWatchTargets } from './claude-auth-sync'
 import { codebuddyAuthWatchTargets, openCodeConnectedAccountsKey } from './harness-auth-sync'
 import { UsageLimits, type UsageLimitsHost } from './limits'
@@ -441,6 +441,276 @@ describe('Batch 2 harness auth and config sync', () => {
     return { ...h, slot, limits, runtime, home, added, reads, sync }
   }
 
+  it('contains Antigravity credential watcher identity I/O failures', async () => {
+    const h = await readyAntigravity()
+    const watcher = (
+      h.agents as unknown as {
+        configWatch: { onAntigravityAuthChanged(slot: Slot): Promise<void> }
+      }
+    ).configWatch
+    const release = vi.spyOn(h.limits, 'releaseAfterAntigravitySwitch')
+    const refresh = vi.spyOn(h.limits, 'refreshLimits')
+    h.sync.mockRejectedValueOnce(new Error('controlled credential read failure'))
+
+    await expect(watcher.onAntigravityAuthChanged(h.slot)).resolves.toBeUndefined()
+
+    expect(release).not.toHaveBeenCalled()
+    expect(refresh).not.toHaveBeenCalled()
+    expect(h.slot.runtime).toBe(h.runtime)
+    expect(h.stops()).toBe(0)
+  })
+
+  it.each(['stopped', 'has', 'isDisabled'] as const)(
+    'rechecks Antigravity credential watcher liveness after identity I/O (%s)',
+    async (guard) => {
+      const h = await readyAntigravity()
+      const watcher = (
+        h.agents as unknown as {
+          configWatch: {
+            onAntigravityAuthChanged(slot: Slot): Promise<void>
+            host: UsageLimitsHost
+          }
+        }
+      ).configWatch
+      const identity = Promise.withResolvers<{ method: null; accountSwitched: boolean }>()
+      h.sync.mockReturnValueOnce(identity.promise)
+      vi.spyOn(h.limits, 'releaseAfterAntigravitySwitch').mockResolvedValue()
+      const hasLimits = vi.spyOn(h.limits, 'hasLimits')
+      const refresh = vi.spyOn(h.limits, 'refreshLimits')
+      const reading = watcher.onAntigravityAuthChanged(h.slot)
+      vi.spyOn(watcher.host, guard).mockReturnValue(guard !== 'has')
+      identity.resolve({ method: null, accountSwitched: true })
+      await reading
+      expect(hasLimits).not.toHaveBeenCalled()
+      expect(refresh).not.toHaveBeenCalled()
+      expect(h.slot.runtime).toBe(h.runtime)
+      expect(h.stops()).toBe(0)
+    },
+  )
+
+  it.each(['absent', 'settled'] as const)(
+    'detaches Antigravity reconciliation from a new startup (captured: %s)',
+    async (captured) => {
+      const h = await readyAntigravity()
+      const identity = Promise.withResolvers<{ method: null; accountSwitched: boolean }>()
+      const previous = Promise.withResolvers<typeof h.runtime>()
+      const startup = Promise.withResolvers<typeof h.runtime>()
+      const release = vi.spyOn(h.limits, 'releaseAfterAntigravitySwitch').mockResolvedValue()
+      h.sync.mockReturnValueOnce(identity.promise)
+      h.slot.starting = captured === 'absent' ? null : previous.promise
+      let finished = false
+      const first = reconcileIdentity(h.limits, h.slot).then(() => {
+        finished = true
+      })
+      previous.resolve(h.runtime)
+      h.slot.starting = startup.promise
+      h.sync.mockResolvedValueOnce({ method: null, accountSwitched: true })
+      const second = reconcileIdentity(h.limits, h.slot)
+      try {
+        await second
+        identity.resolve({ method: null, accountSwitched: true })
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(finished).toBe(true)
+        expect(release).not.toHaveBeenCalled()
+        expect(h.slot.starting).toBe(startup.promise)
+        h.slot.starting = null
+        startup.resolve(h.runtime)
+        await first
+        await h.limits.readSignInMethod(h.slot)
+        expect(release).toHaveBeenCalledTimes(2)
+        expect(release.mock.calls.map((call) => call[1])).toEqual([h.runtime, h.runtime])
+      } finally {
+        identity.resolve({ method: null, accountSwitched: false })
+        h.slot.starting = null
+        startup.resolve(h.runtime)
+        await Promise.allSettled([first, second])
+        await h.limits.readSignInMethod(h.slot)
+      }
+    },
+  )
+
+  it.each(['connected', 'opening', 'idle', 'stopping'] as const)(
+    'preflights Antigravity scoped stopping across startup with a %s runtime',
+    async (session) => {
+      const h = await readyAntigravity()
+      await h.agents.stop(h.slot.id)
+      // The startup notification must not independently flush the restart flags under test.
+      vi.spyOn(h.agents, 'sessionsChanged').mockImplementation(() => {})
+      const entered = Promise.withResolvers<void>()
+      const initialized = Promise.withResolvers<void>()
+      const stopped = Promise.withResolvers<void>()
+      const opening = Promise.withResolvers<void>()
+      const watcher = (
+        h.agents as unknown as {
+          configWatch: {
+            recordStartupInitOptions(slot: Slot, runtime: typeof h.runtime): Promise<void>
+          }
+        }
+      ).configWatch
+      vi.spyOn(watcher, 'recordStartupInitOptions').mockImplementationOnce(() => {
+        entered.resolve()
+        return initialized.promise
+      })
+      h.sync.mockResolvedValue({ method: 'oauth-personal', accountSwitched: false })
+      const starting = h.agents.ensureReady(h.slot.id)
+      await entered.promise
+      const runtime = h.slot.runtime!
+      expect(runtime).not.toBe(h.runtime)
+      expect(h.slot.starting).not.toBeNull()
+      const host = (h.limits as unknown as { host: UsageLimitsHost }).host
+      const idle = setTimeout(() => {}, 60_000)
+      const progress = setTimeout(() => {}, 60_000)
+      const abort = new AbortController()
+      Object.assign(h.slot, {
+        idleTimer: idle,
+        progressTimer: progress,
+        proxyRestartPending: true,
+        unhealthyRestartPending: true,
+        launchAbort: abort,
+      })
+      const cleanup = host.stopProcess(h.slot, runtime)
+      let finished = false
+      void cleanup.then(() => {
+        finished = true
+      })
+      try {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(h.slot.idleTimer).toBe(idle)
+        expect(h.slot.progressTimer).toBe(progress)
+        expect(h.slot.proxyRestartPending).toBe(true)
+        expect(h.slot.unhealthyRestartPending).toBe(true)
+        expect(abort.signal.aborted).toBe(false)
+        expect(finished).toBe(false)
+        if (session === 'connected') h.agents.hooks.liveSessions = () => 1
+        if (session === 'opening') h.slot.openings.add(opening.promise)
+        if (session === 'stopping') h.slot.stopping = stopped.promise
+        initialized.resolve()
+        expect(await starting).toBe(runtime)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        if (session === 'stopping') {
+          expect(finished).toBe(false)
+          expect(h.stops()).toBe(1)
+          expect(abort.signal.aborted).toBe(false)
+          h.agents.hooks.liveSessions = () => 1
+          h.slot.stopping = null
+          stopped.resolve()
+        }
+        await cleanup
+        const kept = session !== 'idle'
+        expect(h.slot.runtime).toBe(kept ? runtime : null)
+        expect(h.stops()).toBe(kept ? 1 : 2)
+        expect(h.slot.idleTimer).toBe(kept ? idle : null)
+        expect(h.slot.progressTimer).toBe(kept ? progress : null)
+        expect(h.slot.proxyRestartPending).toBe(kept)
+        expect(h.slot.unhealthyRestartPending).toBe(kept)
+        expect(abort.signal.aborted).toBe(!kept)
+      } finally {
+        initialized.resolve()
+        stopped.resolve()
+        h.slot.stopping = null
+        opening.resolve()
+        h.slot.openings.delete(opening.promise)
+        await Promise.allSettled([starting, cleanup])
+        clearTimeout(idle)
+        clearTimeout(progress)
+        h.slot.idleTimer = h.slot.progressTimer = null
+        h.slot.launchAbort = null
+      }
+    },
+  )
+
+  it.each(['startup', 'stop'] as const)(
+    'skips Antigravity replacement options removal after waiting for an old %s',
+    async (waiting) => {
+      const h = await readyAntigravity()
+      const host = (h.limits as unknown as { host: UsageLimitsHost }).host
+      const stopped = Promise.withResolvers<void>()
+      const startup = Promise.withResolvers<typeof h.runtime>()
+      const removal = Promise.withResolvers<void>()
+      const waited = vi.spyOn(timings, 'settledWithin').mockImplementation((promise) => promise)
+      if (waiting === 'startup') h.slot.starting = startup.promise
+      else h.slot.stopping = stopped.promise
+      let finished = false
+      const cleanup = host.stopProcess(h.slot, h.runtime).then(() => {
+        finished = true
+      })
+      try {
+        await h.slot.launched!.stop({ quitting: false })
+        h.slot.starting = null
+        h.slot.stopping = null
+        const replacement = await h.agents.ensureReady(h.slot.id)
+        h.slot.optionsRemoval = removal.promise
+        stopped.resolve()
+        startup.resolve(h.runtime)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(finished).toBe(true)
+        expect(waited).not.toHaveBeenCalled()
+        expect(h.slot.runtime).toBe(replacement)
+        expect(h.stops()).toBe(1)
+      } finally {
+        stopped.resolve()
+        startup.resolve(h.runtime)
+        removal.resolve()
+        h.slot.starting = null
+        h.slot.stopping = null
+        h.slot.optionsRemoval = null
+        await cleanup
+      }
+    },
+  )
+
+  it('keeps Antigravity scoped quit independent of an unfinished startup', async () => {
+    const h = await readyAntigravity()
+    const host = (h.limits as unknown as { host: UsageLimitsHost }).host
+    const startup = Promise.withResolvers<typeof h.runtime>()
+    h.slot.starting = startup.promise
+    const manager = h.agents as unknown as { stopped: boolean }
+    manager.stopped = true
+    let finished = false
+    const cleanup = host.stopProcess(h.slot, h.runtime).then(() => {
+      finished = true
+    })
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(finished).toBe(true)
+      expect(h.stops()).toBe(1)
+      expect(h.slot.runtime).toBeNull()
+    } finally {
+      h.slot.starting = null
+      startup.resolve(h.runtime)
+      await cleanup
+    }
+  })
+
+  it.each([true, false])(
+    'samples Antigravity plan refresh after identity I/O changes it to %s',
+    async (needsRefresh) => {
+      const h = await readyAntigravity()
+      const entered = Promise.withResolvers<void>()
+      const identity = Promise.withResolvers<{ method: string; accountSwitched: boolean }>()
+      h.slot.agyPlanNeedsRefresh = !needsRefresh
+      h.sync.mockImplementationOnce(() => {
+        entered.resolve()
+        return identity.promise
+      })
+      const release = vi.spyOn(h.limits, 'releaseAfterAntigravitySwitch')
+      const reader = h.limits as unknown as { readAntigravityLimits(slot: Slot): Promise<void> }
+      const reading = reader.readAntigravityLimits(h.slot)
+      try {
+        await entered.promise
+        h.slot.agyPlanNeedsRefresh = needsRefresh
+        identity.resolve({ method: 'api-key', accountSwitched: false })
+        await reading
+        expect(release).toHaveBeenCalledTimes(needsRefresh ? 1 : 0)
+        expect(h.stops()).toBe(needsRefresh ? 1 : 0)
+        expect(h.slot.runtime).toBe(needsRefresh ? null : h.runtime)
+      } finally {
+        identity.resolve({ method: 'api-key', accountSwitched: false })
+        await reading
+      }
+    },
+  )
+
   it.each(['runtime', 'null'] as const)(
     'serializes Antigravity releases without losing a list waiter (%s)',
     async (target) => {
@@ -452,10 +722,10 @@ describe('Batch 2 harness auth and config sync', () => {
         return cleanup.promise
       })
       h.sync.mockResolvedValue({ method: 'oauth-personal', accountSwitched: false })
-      const first = reconcileAntigravityIdentity(h.limits, h.slot, true)
+      const first = reconcileIdentity(h.limits, h.slot, () => true)
       await entered.promise
       if (target === 'null') h.slot.runtime = null
-      const second = reconcileAntigravityIdentity(h.limits, h.slot, true)
+      const second = reconcileIdentity(h.limits, h.slot, () => true)
       let listed = false
       const listing = h.agents.list().then(() => (listed = true))
       try {
@@ -485,7 +755,7 @@ describe('Batch 2 harness auth and config sync', () => {
       return cleanup.promise
     })
     h.sync.mockResolvedValue({ method: null, accountSwitched: false })
-    const first = reconcileAntigravityIdentity(h.limits, h.slot, true)
+    const first = reconcileIdentity(h.limits, h.slot, () => true)
     const observed = Promise.allSettled([first])
     await entered.promise
     const listing = h.agents.list()

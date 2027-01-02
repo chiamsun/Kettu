@@ -39,7 +39,7 @@ export function askLive(limits: UsageLimits, slot: Slot): Promise<LiveAnswer> {
 }
 
 async function ask(limits: UsageLimits, slot: Slot): Promise<LiveAnswer> {
-  const { accountSwitched } = await reconcileAntigravityIdentity(limits, slot)
+  const { accountSwitched } = await reconcileIdentity(limits, slot)
   if (accountSwitched) {
     return 'moved'
   }
@@ -66,13 +66,12 @@ async function ask(limits: UsageLimits, slot: Slot): Promise<LiveAnswer> {
   return 'unsure'
 }
 
-export async function reconcileAntigravityIdentity(limits: UsageLimits, slot: Slot, force = false) {
-  const runtime = slot.runtime
-  const pending = slot.starting
+export async function reconcileIdentity(limits: UsageLimits, slot: Slot, force?: () => boolean) {
+  const { runtime, starting } = slot
   const sync = await limits.syncAntigravityIdentity(slot)
-  if (sync.accountSwitched || force) {
+  if (sync.accountSwitched || force?.()) {
     void limits.cancelAntigravityUsage(slot)
-    const target = pending?.then((started) => runtime ?? started).catch(() => null) ?? runtime
+    const target = starting?.then((started) => runtime ?? started).catch(() => null) ?? runtime
     const tracked = Promise.all([target, pendingReleases.get(slot)])
       .then(([observed]) => limits.releaseAfterAntigravitySwitch(slot, observed, false))
       .catch((error: unknown) => limits.logAntigravityReleaseError(slot, error))
@@ -80,8 +79,8 @@ export async function reconcileAntigravityIdentity(limits: UsageLimits, slot: Sl
         if (pendingReleases.get(slot) === tracked) pendingReleases.delete(slot)
       })
     pendingReleases.set(slot, tracked)
-    // A startup observer cannot await the start that is waiting for it.
-    if (!pending || slot.starting !== pending) await tracked
-  } else if (!slot.starting) await pendingReleases.get(slot)
+  }
+  // A startup observer cannot await the start that is waiting for it.
+  if (!slot.starting) await pendingReleases.get(slot)
   return sync
 }

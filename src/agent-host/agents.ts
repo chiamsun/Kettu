@@ -5266,7 +5266,9 @@ export class AgentManager {
   private async stopProcess(slot: Slot, runtime?: AgentRuntime): Promise<void> {
     if (runtime) {
       if (slot.runtime !== runtime) return
+      if (slot.starting && !(this.stopped && slot.launched)) await slot.starting.catch(() => {})
       if (slot.stopping) await slot.stopping
+      if (slot.runtime !== runtime) return
       if (slot.optionsRemoval) await settledWithin(slot.optionsRemoval, REMOVAL_WAIT_MS)
       if (slot.stopping) await slot.stopping
       if (slot.runtime !== runtime) return
@@ -5285,7 +5287,7 @@ export class AgentManager {
     // waited for, not a `session/new` still unanswered, whose late answer is removed anyway.
     if (!runtime && slot.optionsRemoval) await settledWithin(slot.optionsRemoval, REMOVAL_WAIT_MS)
     const launched = slot.launched
-    if (!launched || (runtime && slot.runtime !== runtime)) return
+    if (!launched) return
     slot.intentionalStop = true
     slot.state = 'stopping'
     this.emit(slot)
