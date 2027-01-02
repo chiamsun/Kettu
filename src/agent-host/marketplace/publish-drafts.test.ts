@@ -91,6 +91,7 @@ describe('the publish page’s edits', () => {
     const { open } = await store()
     const first = open()
     const saved = await first.saveEdits('/home/me/skill', null, manifest, edits)
+    expect(saved.edits).toEqual(edits)
     await first.flush()
     const again = open()
     await again.ready

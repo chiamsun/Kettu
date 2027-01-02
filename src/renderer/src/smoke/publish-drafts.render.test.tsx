@@ -8,6 +8,7 @@ import {
   LISTING_LINE_CHARS,
   type MarketPublished,
   type MineListing,
+  type PublishDraft,
   type PublishDraftEdits,
 } from '@shared/market-publish'
 import { applyLanguage } from '@renderer/lib/i18n'
@@ -185,7 +186,18 @@ const lastUnsaved = () =>
 const pause = () => act(() => new Promise((resolve) => setTimeout(resolve, 800)))
 
 beforeEach(() => {
-  answers = { 'market.saveDraftEdits': () => null }
+  answers = {
+    'market.saveDraftEdits': (params) => ({
+      id: 'saved-draft',
+      ...(params as Pick<PublishDraft, 'path' | 'listingId' | 'manifest' | 'edits'>),
+      sessionId: null,
+      sessionTitle: null,
+      agentId: null,
+      createdAt: 1,
+      error: null,
+      problems: [],
+    }),
+  }
   requests = []
   applyLanguage('en')
   seedStores()

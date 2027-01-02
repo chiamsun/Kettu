@@ -135,8 +135,9 @@ function linkRefused(message: string): boolean {
   return /visibility must be/i.test(message) && !/\blink\b/.test(message)
 }
 
+const pendingDrafts = new Map<string, { edits: PublishFlow['edits']; stop: () => void }>()
 export function usePublishReview(
-  flow: PublishFlow,
+  input: PublishFlow,
   {
     leave: goBack,
     published: onPublished,
@@ -153,9 +154,15 @@ export function usePublishReview(
   const { t } = useTranslation(['marketplace', 'session'])
   const scope = useHostScope()
   const store = usePublishedStore()
+  const pendingKey = JSON.stringify([scope.hostId, input.folder])
+  const pending = pendingDrafts.get(pendingKey)
+  const flow = { ...input, edits: { ...pending?.edits, ...input.edits } }
   const published = store((s) => s.published)
   const draftsSettled = store((s) => s.settled)
   const publishedAccount = store((s) => s.account)
+  useEffect(() => {
+    if (!store.getState().settled && !store.getState().loading) void store.getState().load()
+  }, [store, draftsSettled, publishedAccount])
   const account = useAccountStore((s) => s.status)
   const id = flow.id
   const draft = flow.draftId ? (published?.drafts.find((d) => d.id === flow.draftId) ?? null) : null
@@ -183,9 +190,8 @@ export function usePublishReview(
     ...(flow.edits?.homepage !== undefined ? { homepage: flow.edits.homepage } : {}),
     ...(flow.edits?.license !== undefined ? { license: flow.edits.license } : {}),
   }))
-  const [notes, setNotes] = useState(
-    flow.edits?.notes ?? stored?.notes ?? flow.agentAsk?.notes ?? first?.notes ?? '',
-  )
+  const [ownNotes, setNotes] = useState(flow.agentAsk?.notes ?? first?.notes ?? '')
+  const notes = flow.edits?.notes ?? stored?.notes ?? flow.agentAsk?.notes ?? ownNotes
   const [visibility, setVisibility] = useState<PublishVisibility>(
     flow.edits?.visibility ??
       stored?.visibility ??
@@ -235,7 +241,8 @@ export function usePublishReview(
     unsaved?: UnsavedListing
     wrote?: boolean
     done?: boolean
-  }>({})
+    pending?: () => void
+  }>({ unsaved: pending?.edits?.unsaved })
   // The name or one line being edited, and how it was when it was opened.
   const field = useRef<{
     code: string
@@ -251,13 +258,6 @@ export function usePublishReview(
   useEffect(() => {
     latest.current = flow
   })
-
-  useEffect(() => {
-    if (stored?.notes == null || (getPublishFlow(id) ?? latest.current).edits?.notes !== undefined)
-      return
-    edited.current.notes = true
-    setNotes(stored.notes)
-  }, [id, stored?.notes])
 
   const discardStaged = (folder: string) => {
     void scope.request('market.discardPublishStaging', { path: folder }).catch(() => {})
@@ -300,7 +300,8 @@ export function usePublishReview(
     adoptPublishFlow(id, next, discardStaged)
     const ask = next.ask
     if (!ask) return
-    if (!edited.current.notes) setNotes(flow.agentAsk?.notes ?? ask.notes ?? '')
+    if (!edited.current.notes)
+      setNotes((getPublishFlow(id) ?? latest.current).agentAsk?.notes ?? ask.notes ?? '')
     if (!edited.current.visibility)
       setVisibility(
         ask.visibility === 'private' || ask.visibility === 'link'
@@ -524,7 +525,32 @@ export function usePublishReview(
   const saveDraft = (edits: PublishDraftEdits) => {
     const kind = ask?.item.kind
     if (!ask || !isPublishableKind(kind) || kept.current.done) return
+    if (!store.getState().published) {
+      kept.current.pending?.()
+      pendingDrafts.get(pendingKey)?.stop()
+      const changes = { ...flow.edits, ...flow.edits?.unsaved }
+      const stop = store.subscribe(({ published }) => {
+        if (!published) return
+        stop()
+        pendingDrafts.delete(pendingKey)
+        updatePublishFlowEdits(id, flow.edits ?? {})
+        const saved = published.drafts.find((draft) => draft.path === flow.folder)?.edits
+        setUnsaved(addUnsaved(saved?.unsaved ?? {}, unsavedNow()))
+        if (alive.current && ownText && saved && fromSource)
+          setText(() => withUnsavedText(withDraftText(fromSource, saved), unsavedNow()))
+        saveDraft({
+          ...edits,
+          ...Object.fromEntries(Object.entries(saved ?? {}).filter(([key]) => !(key in changes))),
+          locales: { ...edits.locales, ...saved?.locales, ...unsavedNow().locales },
+          unsaved: unsavedNow(),
+        })
+      })
+      pendingDrafts.set(pendingKey, { edits: flow.edits, stop })
+      kept.current.pending = stop
+      return
+    }
     kept.current.wrote = true
+    const savedAccount = store.getState().account
     scope
       .request('market.saveDraftEdits', {
         path: flow.folder,
@@ -538,7 +564,7 @@ export function usePublishReview(
         },
         edits: stamped(edits),
       })
-      .then(() => store.getState().load())
+      .then((draft) => store.getState().keepDraft(draft, savedAccount))
       .catch(() => {})
   }
   // The flow holds the newest while it is open; a save can end after it closed.
@@ -550,7 +576,7 @@ export function usePublishReview(
   }
   /** Notes a change the listing does not have, until a save says it does. */
   const changing = (change: UnsavedListing) => {
-    if (newVersion) setUnsaved(addUnsaved(unsavedNow(), change))
+    setUnsaved(addUnsaved(unsavedNow(), change))
   }
   /** Saves what the listing lacks to the folder's draft, when there is any or a draft to empty. */
   const keepDraft = () => {
@@ -617,7 +643,6 @@ export function usePublishReview(
     const keeps = listing && fromSource ? restoreEmptyText(next, fromSource, code) : next
     setOwnText(next)
     updatePublishFlowEdits(id, { text: keeps })
-    if (!newVersion) return
     const now = unsavedNow()
     const own = keeps.texts[code]
     if (keeps !== next && (original || !own || own === fromSource?.texts[code])) {
@@ -1070,6 +1095,7 @@ export function usePublishReview(
   /** The folder's draft with all the page's text, as a first publish keeps it. */
   function textEdits(now: ListingText, lacks: UnsavedListing): PublishDraftEdits {
     return {
+      ...stored,
       language: now.original,
       name: now.texts[now.original]?.name ?? ask!.item.name,
       description: now.texts[now.original]?.description ?? ask!.item.description,
@@ -1082,7 +1108,7 @@ export function usePublishReview(
       about: ownAbout ?? stored?.about ?? null,
       categories: ownCategories ?? stored?.categories ?? null,
       notes: flow.edits?.notes ?? stored?.notes ?? null,
-      visibility: fresh ? visibility : null,
+      visibility: fresh ? (flow.edits?.visibility ?? stored?.visibility ?? visibility) : null,
       examples: ownExtras.examples ?? stored?.examples ?? null,
       homepage: 'homepage' in ownExtras ? (ownExtras.homepage ?? null) : (stored?.homepage ?? null),
       license: 'license' in ownExtras ? (ownExtras.license ?? null) : (stored?.license ?? null),
@@ -1101,17 +1127,18 @@ export function usePublishReview(
   useEffect(() => {
     if (!draftKey || kept.current.done) return
     const edits = JSON.parse(draftKey) as PublishDraftEdits
+    if (!store.getState().published) return saveDraft(edits)
     const timer = setTimeout(() => {
       // With everything on the listing there is nothing to keep, only a draft to empty.
-      const empty =
-        writesLive &&
-        edits.notes == null &&
-        !edits.fixes?.length &&
-        Object.keys(unsavedNow()).length === 0
-      if (empty && !kept.current.wrote && !stored) return
+      const empty = writesLive && !Object.keys(unsavedNow()).length
+      if (empty && edits.notes == null && !edits.fixes?.length && !kept.current.wrote && !stored)
+        return
       saveDraft(edits)
     }, 600)
-    return () => clearTimeout(timer)
+    return () => {
+      clearTimeout(timer)
+      if (!alive.current) saveDraft(edits)
+    }
     // The key holds every edit; the rest only names where they go.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftKey])

@@ -7,6 +7,7 @@ import {
   sameMarketAccount,
   type MarketAccount,
   type MarketPublished,
+  type PublishDraft,
 } from '@shared/market-publish'
 import { toast } from '@renderer/components/ui/toast'
 import { errorCode, errorMessage, type HostRequest } from '@renderer/lib/host'
@@ -57,12 +58,12 @@ export interface PublishedStore {
   /** Why the host could not be asked; what it answered before stays. */
   error: string | null
   loading: boolean
-  /** The current account's first listings and drafts read succeeded or failed. */
   settled: boolean
   /** Asks whether the tab shows. */
   loadAccount(): Promise<void>
   /** Reads the account, its listings and the drafts. */
   load(): Promise<void>
+  keepDraft(draft: PublishDraft, account: PublishedStore['account']): void
 }
 
 export type PublishedStoreHook = UseBoundStore<StoreApi<PublishedStore>>
@@ -99,6 +100,13 @@ export function createPublishedStore(request: HostRequest): PublishedStoreHook {
       error: null,
       loading: false,
       settled: false,
+      keepDraft(draft, account) {
+        const { published } = get()
+        if (!published || !sameMarketAccount(published.account, account)) return
+        latestLoad = ++seq
+        const drafts = [...published.drafts.filter((item) => item.path !== draft.path), draft]
+        set({ published: { ...published, drafts }, loading: false })
+      },
       async loadAccount() {
         const id = ++seq
         latestAccount = id

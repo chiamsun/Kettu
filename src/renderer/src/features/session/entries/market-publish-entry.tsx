@@ -522,12 +522,9 @@ function ReadyCard({
   const newVersion = entry.listingId !== null
   const look = () => {
     if (!entry.path) return
+    const { id: entryId, notes } = entry
     openPublishReview(
-      {
-        folder: entry.path,
-        label: entry.folder,
-        agentAsk: { sessionId, entryId: entry.id, notes: entry.notes },
-      },
+      { folder: entry.path, label: entry.folder, agentAsk: { sessionId, entryId, notes } },
       hostId,
     )
   }
