@@ -252,6 +252,10 @@ describe('what a listing does not have yet', () => {
     ).toBe(false)
   })
 
+  it.each(['', '   '])('takes cleared notes %j without other edits as spent', (notes) => {
+    expect(isSpentDraft({ ...draft, edits: { ...edits, notes, unsaved: {} } }, mine([]))).toBe(true)
+  })
+
   it('reads unsaved changes back field by field', () => {
     const unsaved = {
       about: 'A README',

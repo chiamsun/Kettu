@@ -8,6 +8,7 @@ import {
   sameMarketAccount,
   type MarketAccount,
   type MarketPublished,
+  type PublishDraft,
 } from '@shared/market-publish'
 import { toast } from '@renderer/components/ui/toast'
 import { errorCode, errorMessage, type HostRequest } from '@renderer/lib/host'
@@ -63,7 +64,8 @@ export interface PublishedStore {
   loadAccount(): Promise<void>
   /** Reads the account, its listings and the drafts. */
   load(): Promise<void>
-  keepDraft(path: string): (draft: MarketPublished['drafts'][number] | null) => void
+  draftEdits(path: string): PublishDraft['edits']
+  keepDraft(path: string, pending?: PublishDraft['edits']): (draft: PublishDraft | null) => void
 }
 
 export type PublishedStoreHook = UseBoundStore<StoreApi<PublishedStore>>
@@ -75,7 +77,7 @@ export function createPublishedStore(request: HostRequest): PublishedStoreHook {
   let latestAccount = 0
   let latestLoad = 0
   let latestResolvedAccount = 0
-  const edits = new Map<string, number>()
+  const edits = new Map<string, { at: number; pending?: PublishDraft['edits'] }>()
 
   return create<PublishedStore>()((set, get) => {
     const applyAccount = (id: number, account: MarketAccount | null) => {
@@ -102,13 +104,14 @@ export function createPublishedStore(request: HostRequest): PublishedStoreHook {
       error: null,
       loading: false,
       settled: false,
-      keepDraft(path) {
-        const revision = ++seq
+      draftEdits: (path) => edits.get(path)?.pending,
+      keepDraft(path, pending) {
+        const revision = { at: Infinity, pending }
         const { account } = get()
         edits.set(path, revision)
         return (draft) => {
           if (edits.get(path) !== revision) return
-          if (!draft) edits.set(path, -revision)
+          edits.set(path, { at: draft ? ++seq : 0 })
           const { published } = get()
           if (!draft || !published || !sameMarketAccount(published.account, account)) return
           const drafts = published.drafts.filter((item) => item.path !== draft.path)
@@ -144,7 +147,8 @@ export function createPublishedStore(request: HostRequest): PublishedStoreHook {
             if (get().account) void get().load()
             return
           }
-          const newer = ({ path }: { path: string }) => (edits.get(path) ?? 0) > id
+          if (!sameMarketAccount(published.account, get().account)) edits.clear()
+          const newer = ({ path }: { path: string }) => (edits.get(path)?.at ?? 0) > id
           if (sameMarketAccount(published.account, get().published?.account))
             published.drafts = get()
               .published!.drafts.filter(newer)

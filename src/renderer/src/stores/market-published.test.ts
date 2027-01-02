@@ -66,19 +66,10 @@ function setup() {
   }) as unknown as HostRequest
   const store = createPublishedStore(request)
   store.setState({ account, published: snapshot(), settled: true })
-  // The fallback lets the same behavioral tests run against the parent implementation.
   const begin = (path = '/skill', invalidate = false) => {
-    const keep = store.getState().keepDraft
-    if (keep.length === 1) {
-      const finish = keep(path)
-      if (invalidate) finish(null)
-      return finish
-    }
-    return (value: PublishDraft | null) =>
-      (keep as unknown as (draft: PublishDraft | null, account: typeof account) => void)(
-        value,
-        account,
-      )
+    const finish = store.getState().keepDraft(path)
+    if (invalidate) finish(null)
+    return finish
   }
   const keep = (value: PublishDraft | null, revision = begin(value?.path)) => revision(value)
   return { store, reads, accounts, begin, keep, request }
@@ -104,17 +95,12 @@ describe('published draft cache ordering and account isolation', () => {
     expect(toast).toHaveBeenCalledOnce()
   })
 
-  it.each([null, ''] as const)(
-    'filters spent drafts while preserving explicit notes %j',
-    (notes) => {
-      const { store, keep } = setup()
-      store.setState({ published: snapshot([draft()]) })
-      keep(draft('/skill', notes))
-      expect(store.getState().published?.drafts).toEqual(
-        notes === null ? [] : [draft('/skill', '')],
-      )
-    },
-  )
+  it.each([null, '', '   '] as const)('filters a spent draft with notes %j', (notes) => {
+    const { store, keep } = setup()
+    store.setState({ published: snapshot([draft()]) })
+    keep(draft('/skill', notes))
+    expect(store.getState().published?.drafts).toEqual([])
+  })
 
   it('places the latest draft first without duplicates', () => {
     const { store, keep } = setup()
@@ -157,14 +143,88 @@ describe('published draft cache ordering and account isolation', () => {
   it('accepts a load issued after saving, including newer listing data', async () => {
     const { store, reads, begin, keep } = setup()
     const revision = begin()
-    const load = store.getState().load()
     keep(draft(), revision)
+    const load = store.getState().load()
     const next = snapshot([draft('/skill', 'From disk')])
     next.mine!.storage.bytes = 50
     reads[0]!.resolve(next)
     await load
     expect(store.getState().published).toEqual(next)
   })
+
+  it.each(['Newest', '', null] as const)(
+    'preserves completed notes %j against a refresh started during the save',
+    async (notes) => {
+      const { store, reads, begin, keep } = setup()
+      store.setState({ published: snapshot([draft('/skill', 'Old notes'), draft('/other')]) })
+      const saving = begin()
+      const load = store.getState().load()
+      keep(draft('/skill', notes), saving)
+      const next = snapshot([draft('/skill', 'Stale disk notes'), draft('/other', 'Refreshed')])
+      next.mine!.storage.bytes = 50
+      reads[0]!.resolve(next)
+      await load
+      expect(store.getState().published?.drafts).toEqual([
+        ...(notes?.trim() ? [draft('/skill', notes)] : []),
+        draft('/other', 'Refreshed'),
+      ])
+      expect(store.getState().published?.mine?.storage.bytes).toBe(50)
+      expect(store.getState().loading).toBe(false)
+    },
+  )
+
+  it('keeps the newest save when responses straddle a stale refresh', async () => {
+    const { store, reads, begin, keep } = setup()
+    const older = begin()
+    const newer = begin()
+    const load = store.getState().load()
+    keep(draft('/skill', 'Newest'), newer)
+    reads[0]!.resolve(snapshot([draft('/skill', 'Stale disk notes')]))
+    await load
+    keep(draft('/skill', 'Older save'), older)
+    expect(store.getState().published?.drafts).toEqual([draft('/skill', 'Newest')])
+  })
+
+  it('rejects a pending save after published reads switch accounts and back', async () => {
+    const { store, reads, begin, keep } = setup()
+    const saving = begin()
+    const leave = store.getState().load()
+    reads[0]!.resolve({ ...snapshot(), account: other })
+    await leave
+    const back = store.getState().load()
+    reads[1]!.resolve(snapshot())
+    await back
+    keep(draft('/skill', 'From the earlier sign-in'), saving)
+    expect(store.getState().published?.drafts).toEqual([])
+  })
+
+  it('retains pending edits across stale reads without inventing a host draft', async () => {
+    const { store, reads } = setup()
+    const finish = store.getState().keepDraft('/skill', edits)
+    const load = store.getState().load()
+    reads[0]!.resolve(snapshot([draft('/skill', 'Stale disk notes')]))
+    await load
+    expect(store.getState().draftEdits('/skill')).toEqual(edits)
+    expect(store.getState().published?.drafts).toEqual([])
+    finish(draft())
+    expect(store.getState().draftEdits('/skill')).toBeUndefined()
+    expect(store.getState().published?.drafts).toEqual([draft()])
+  })
+
+  it.each(['account', 'published'])(
+    'clears pending edits on an account change observed through %s',
+    async (method) => {
+      const { store, reads, accounts } = setup()
+      const finish = store.getState().keepDraft('/skill', edits)
+      const change = method === 'account' ? store.getState().loadAccount() : store.getState().load()
+      if (method === 'account') accounts[0]!.resolve({ account: other })
+      else reads[0]!.resolve({ ...snapshot(), account: other })
+      await change
+      expect(store.getState().draftEdits('/skill')).toBeUndefined()
+      finish(draft())
+      expect(store.getState().published?.drafts ?? []).toEqual([])
+    },
+  )
 
   it.each(['publish', 'discard'])('invalidates a pending save after %s', () => {
     const { store, begin, keep } = setup()
@@ -183,6 +243,22 @@ describe('published draft cache ordering and account isolation', () => {
     store.setState({ account, published: snapshot() })
     keep(draft(), pending)
     expect(store.getState().published?.drafts).toEqual([])
+  })
+
+  it('invalidates pending edits after notified logout and re-sign-in', async () => {
+    let next: MarketPublished = { ...snapshot(), account: null }
+    const request = vi.fn(async () => next) as unknown as HostRequest
+    const store = publishedStore('notified-account-cycle-review6', request)
+    store.setState({ account, published: snapshot(), settled: true })
+    const finish = store.getState().keepDraft('/skill', edits)
+    marketPublishedChanged('notified-account-cycle-review6')
+    await vi.waitFor(() => expect(store.getState().account).toBeNull())
+    next = snapshot()
+    marketPublishedChanged('notified-account-cycle-review6')
+    await vi.waitFor(() => expect(store.getState().account).toEqual(account))
+    finish(draft('/skill', 'From before logout'))
+    expect(store.getState().published?.drafts).toEqual([])
+    expect(store.getState().draftEdits('/skill')).toBeUndefined()
   })
 })
 

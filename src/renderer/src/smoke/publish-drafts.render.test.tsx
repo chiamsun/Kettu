@@ -1,7 +1,7 @@
 // What the publish page writes, checked by the requests it makes: a README draft goes only to the
 // language it was written for, and the folder's draft keeps only what is not on the listing yet.
 
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { PublishPlan } from '@shared/agent-host'
 import {
@@ -15,6 +15,7 @@ import { applyLanguage } from '@renderer/lib/i18n'
 import type { HostRequest } from '@renderer/lib/host'
 import { endPublishFlow, openPublishReview } from '@renderer/features/marketplace/publish-flow'
 import { PublishReviewPage } from '@renderer/features/marketplace/publish-review'
+import { publishIdOf } from '@renderer/features/marketplace/published-keys'
 import {
   getPublishFlow,
   usePublishFlow,
@@ -23,7 +24,8 @@ import {
 import { usePublishReview } from '@renderer/features/marketplace/publish-review-state'
 import { MarketPublishEntry } from '@renderer/features/session/entries/market-publish-entry'
 import { useThreadsStore } from '@renderer/stores/threads'
-import { useViewStore } from '@renderer/stores/view'
+import { goBack, openSession, useViewStore } from '@renderer/stores/view'
+import { useSessionsStore } from '@renderer/stores/sessions'
 import { HostScopeContext, LOCAL_SCOPE } from '@renderer/stores/host-scope'
 import { publishedStore, type PublishedStoreHook } from '@renderer/stores/market-published'
 import { seedStores, settle } from './fixtures'
@@ -423,13 +425,13 @@ const firstPublish: PublishPlan = {
 
 // Uses the same subscribed flow and production review hook as ReviewBody, exposing readiness
 // and notes while the real page's publish panel is disabled during the initial read.
-function ReviewControls({ id }: { id: string }) {
+function ReviewControls({ id, leave }: { id: string; leave?: () => void }) {
   const current = usePublishFlow(id)
-  return current ? <ControlsBody current={current} /> : null
+  return current ? <ControlsBody current={current} leave={leave} /> : null
 }
 
-function ControlsBody({ current }: { current: PublishFlow }) {
-  const review = usePublishReview(current, { leave() {}, published() {} })
+function ControlsBody({ current, leave = () => {} }: { current: PublishFlow; leave?: () => void }) {
+  const review = usePublishReview(current, { leave, published() {} })
   return (
     <>
       <input
@@ -441,15 +443,17 @@ function ControlsBody({ current }: { current: PublishFlow }) {
         Send version
       </button>
       <output aria-label="Visibility">{review.visibility}</output>
+      <output aria-label="Fixes">{JSON.stringify(review.settles)}</output>
+      <output aria-label="Version">{review.version}</output>
       <button onClick={() => void review.discardDraft()}>Discard draft</button>
     </>
   )
 }
 
-function controls(id = flow!) {
+function controls(id = flow!, leave?: () => void) {
   return render(
     <HostScopeContext.Provider value={{ ...LOCAL_SCOPE, hostId: activeHost, request }}>
-      <ReviewControls id={id} />
+      <ReviewControls id={id} leave={leave} />
     </HostScopeContext.Provider>,
   )
 }
@@ -462,10 +466,130 @@ async function writeNotes(value: string) {
 }
 
 describe('#14974 release notes and initial draft reads', () => {
-  it.each([undefined, ''] as const)(
-    'carries ReadyCard notes through checkFolder and publish, with edit %j',
-    async (edit) => {
-      const close = await openPage()
+  it.each([
+    { wait: false, cached: true, notes: 'Latest release notes' },
+    { wait: true, cached: true, notes: 'Latest release notes' },
+    { wait: false, cached: false, notes: 'First release notes' },
+    { wait: true, cached: true, notes: '' },
+  ])('keeps notes through Back and card reopen: %j', async ({ wait, cached, notes }) => {
+    const close = await openPage(cached ? { ...oldEdits, notes: 'Older disk notes' } : undefined)
+    close()
+    endPublishFlow(flow!)
+    const sessionId = 'running'
+    const entryId = 'back-reopen-entry'
+    useThreadsStore.setState({
+      replicas: {
+        [sessionId]: {
+          state: {
+            byId: {
+              [entryId]: {
+                ...plan.ask!,
+                id: entryId,
+                kind: 'market_publish',
+                outcome: null,
+                notes: 'Agent notes',
+              },
+            },
+          },
+        },
+      },
+    } as never)
+    openSession(sessionId, useSessionsStore.getState().byId[sessionId]!.projectPath)
+    const save = deferred<PublishDraft>()
+    let saved = false
+    answers['market.saveDraftEdits'] = () =>
+      save.promise.then((draft) => {
+        saved = true
+        return draft
+      })
+    answers['market.checkFolder'] = () => plan
+    answers['market.answerPublish'] = () => ({})
+    function Navigation() {
+      const main = useViewStore((state) => state.main)
+      if (main.kind === 'marketplace' && main.item) {
+        const id = publishIdOf(main.item)!
+        return <PublishReviewPage id={id} back={() => goBack(() => true)} />
+      }
+      return <MarketPublishEntry sessionId={sessionId} entryId={entryId} agentName="Publisher" />
+    }
+    render(
+      <HostScopeContext.Provider value={{ ...LOCAL_SCOPE, hostId: activeHost, request }}>
+        <Navigation />
+      </HostScopeContext.Provider>,
+    )
+    await click('button', 'Take a look')
+    const first = useViewStore.getState().main
+    expect(first.kind).toBe('marketplace')
+    const firstId = publishIdOf((first as { item: string }).item)!
+    flow = firstId
+    await click('button', 'Publish 1.1.0')
+    await act(async () => {
+      fireEvent.change(screen.getByRole('textbox', { name: 'What changed' }), {
+        target: { value: notes },
+      })
+    })
+    await click('button', 'Cancel')
+    if (wait) await pause()
+    // The page's Back link is labelled by its Publish destination.
+    await click('button', 'Publish')
+    expect(getPublishFlow(firstId)).toBeNull()
+    expect(useViewStore.getState().main).toMatchObject({ kind: 'session', sessionId })
+    expect(sent('market.saveDraftEdits').length).toBeGreaterThan(0)
+    await click('button', 'Take a look')
+    const reopened = useViewStore.getState().main
+    flow = publishIdOf((reopened as { item: string }).item)!
+    expect(flow).not.toBe(firstId)
+    await click('button', 'Publish 1.1.0')
+    expect(
+      (screen.getByRole('textbox', { name: 'What changed' }) as HTMLTextAreaElement).value,
+    ).toBe(notes)
+    expect(saved).toBe(false)
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByRole('dialog')).getByRole('button', { name: 'Publish 1.1.0' }),
+      )
+    })
+    await settle()
+    expect(sent('market.answerPublish').at(-1)).toMatchObject({
+      sessionId,
+      entryId,
+      decision: 'confirm',
+      notes,
+    })
+    expect(saved).toBe(false)
+    const payload = sent('market.saveDraftEdits').at(-1) as Pick<PublishDraft, 'edits'>
+    const draft = {
+      id: 'saved-after-publish',
+      path: FOLDER,
+      manifest: {
+        slug: 'pr-description',
+        name: 'PR description',
+        kind: 'skill' as const,
+        version: '1.1.0',
+        description: '',
+      },
+      listingId: LISTING,
+      sessionId: null,
+      sessionTitle: null,
+      agentId: null,
+      createdAt: 1,
+      error: null,
+      problems: [],
+      ...payload,
+    }
+    await act(async () => save.resolve(draft))
+  })
+
+  it.each([
+    { edit: undefined, saved: undefined },
+    { edit: '', saved: undefined },
+    { edit: undefined, saved: '' },
+    { edit: undefined, saved: 'Stale disk notes' },
+    { edit: undefined, saved: '   ' },
+  ] as const)(
+    'carries ReadyCard notes through checkFolder and publish: %j',
+    async ({ edit, saved }) => {
+      const close = await openPage(saved === undefined ? undefined : { ...oldEdits, notes: saved })
       close()
       endPublishFlow(flow!)
       flow = null
@@ -631,6 +755,96 @@ describe('#14974 release notes and initial draft reads', () => {
 })
 
 describe('first publish cancellation and draft cleanup', () => {
+  it('leaves after discarding and refreshing even when the page follows flow removal', async () => {
+    const refresh = deferred<MarketPublished>()
+    answers['market.discardPublishDraft'] = () => ({})
+    const close = await openPage(oldEdits, plan, undefined, 'draft-1')
+    close()
+    let left = 0
+    controls(flow!, () => left++)
+    answers['market.published'] = () => refresh.promise
+    await click('button', 'Discard draft')
+    await act(async () => refresh.resolve({ ...activePublished, drafts: [] }))
+    await settle()
+    expect(left).toBe(1)
+    expect(getPublishFlow(flow!)).toBeNull()
+  })
+
+  it.each(['', '   '])('removes a notes-only draft after clearing it to %j', async (notes) => {
+    const close = await openPage()
+    close()
+    controls()
+    await writeNotes('Temporary notes')
+    await pause()
+    expect(activeStore.getState().published?.drafts).toHaveLength(1)
+    await writeNotes(notes)
+    await pause()
+    expect(activeStore.getState().published?.drafts).toEqual([])
+  })
+
+  it.each([{ fixes: [] }, { fixes: ['kept'] }])(
+    'restores delayed fixes %j and the chosen version',
+    async ({ fixes }) => {
+      const pending = deferred<MarketPublished>()
+      answers['market.people'] = (params) =>
+        (params as { call: { do: string } }).call.do === 'issues'
+          ? {
+              result: {
+                items: [
+                  { id: 'kept', state: 'new' },
+                  { id: 'default', state: 'seen' },
+                ],
+              },
+            }
+          : new Promise(() => {})
+      answers['market.publishFolder'] = () => listing
+      const close = await openPage(
+        { ...oldEdits, fixes, version: '1.0.1' },
+        { ...plan, picksVersion: true },
+        pending.promise,
+      )
+      close()
+      activePublished.mine!.listings = [
+        { ...listing, versions: [{ version: '1.0.0', status: 'published' }] },
+      ] as never
+      controls()
+      await act(async () => pending.resolve(activePublished))
+      await settle()
+      expect(screen.getByLabelText('Fixes').textContent).toBe(JSON.stringify(fixes))
+      expect(screen.getByLabelText('Version').textContent).toBe('1.0.1')
+      await click('button', 'Send version')
+      expect(sent('market.publishFolder').at(-1)).toMatchObject({ fixes, version: '1.0.1' })
+    },
+  )
+
+  it('allows a host draft refresh after the pending save rejects', async () => {
+    const save = deferred<PublishDraft>()
+    const refresh = deferred<MarketPublished>()
+    answers['market.saveDraftEdits'] = () => save.promise
+    const close = await openPage({ ...oldEdits, notes: 'Host notes' })
+    close()
+    controls()
+    await writeNotes('Failed local notes')
+    await pause()
+    answers['market.published'] = () => refresh.promise
+    const load = activeStore.getState().load()
+    await act(async () => save.reject(new Error('disk full')))
+    await act(async () =>
+      refresh.resolve({
+        ...activePublished,
+        drafts: [
+          {
+            ...activePublished.drafts[0]!,
+            edits: { ...oldEdits, notes: 'Refreshed host notes' },
+          },
+        ],
+      }),
+    )
+    await load
+    expect(activeStore.getState().published?.drafts[0]?.edits?.notes).toBe('Refreshed host notes')
+    expect(activeStore.getState().draftEdits(FOLDER)).toBeUndefined()
+  })
+
   it.each(['publish', 'discard'])(
     'does not resurrect a late save during %s refresh',
     async (operation) => {

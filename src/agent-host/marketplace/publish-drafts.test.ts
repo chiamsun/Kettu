@@ -116,7 +116,7 @@ describe('the publish page’s edits', () => {
       const [read] = again.list()
       expect(read?.edits?.notes).toBe(notes)
       expect(read).toBeDefined()
-      expect(isSpentDraft(read!, null)).toBe(notes === null)
+      expect(isSpentDraft(read!, null)).toBe(!notes?.trim())
     },
   )
 

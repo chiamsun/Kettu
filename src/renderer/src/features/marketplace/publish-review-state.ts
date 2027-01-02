@@ -155,17 +155,17 @@ export function usePublishReview(
   const store = usePublishedStore()
   const published = store((s) => s.published)
   const draftsSettled = store((s) => s.settled)
-  const loading = store((s) => s.loading)
   const publishedAccount = store((s) => s.account)
   useEffect(() => {
-    if (!draftsSettled && !loading) void store.getState().load()
-  }, [store, draftsSettled, loading, publishedAccount])
+    if (!draftsSettled && !store.getState().loading) void store.getState().load()
+  }, [store, draftsSettled, publishedAccount])
   const account = useAccountStore((s) => s.status)
   const id = flow.id
   const draft = flow.draftId ? (published?.drafts.find((d) => d.id === flow.draftId) ?? null) : null
   // What the publisher left on this page before, kept on the host with the folder's draft.
   const folderDraft = published?.drafts.find((d) => d.path === flow.folder) ?? null
-  const stored: PublishDraftEdits | null = folderDraft?.edits ?? null
+  const pending = store.getState().draftEdits(flow.folder)
+  const stored = pending ?? folderDraft?.edits ?? null
   // What the Marketplace found in the folder, until a version of it passes.
   const refusedDraft = draft ?? folderDraft
   const refusedProblems = refusedDraft?.problems ?? []
@@ -188,7 +188,8 @@ export function usePublishReview(
     ...(flow.edits?.license !== undefined ? { license: flow.edits.license } : {}),
   }))
   const [ownNotes, setNotes] = useState(flow.edits?.notes ?? stored?.notes ?? first?.notes ?? '')
-  const notes = flow.edits?.notes ?? stored?.notes ?? flow.agentAsk?.notes ?? ownNotes
+  const notes =
+    flow.edits?.notes ?? pending?.notes ?? flow.agentAsk?.notes ?? stored?.notes ?? ownNotes
   const [ownVisibility, setVisibility] = useState<PublishVisibility>(
     flow.edits?.visibility ??
       stored?.visibility ??
@@ -198,12 +199,14 @@ export function usePublishReview(
   )
   const visibility = flow.edits?.visibility ?? stored?.visibility ?? ownVisibility
   // The feedback the version settles and the number picked for it; null until the publisher says.
-  const [ownFixes, setOwnFixes] = useState<string[] | null>(
+  const [initialFixes, setOwnFixes] = useState<string[] | null>(
     flow.edits?.fixes ?? stored?.fixes ?? first?.fixes ?? null,
   )
-  const [ownVersion, setOwnVersion] = useState<string | null>(
+  const ownFixes = flow.edits?.fixes ?? stored?.fixes ?? initialFixes
+  const [initialVersion, setOwnVersion] = useState<string | null>(
     flow.edits?.version ?? stored?.version ?? null,
   )
+  const ownVersion = flow.edits?.version ?? stored?.version ?? initialVersion
   const [handle, setHandle] = useState(flow.edits?.handle ?? first?.publisher?.suggested ?? '')
   const [mode, setMode] = useState<PublishMode>(() =>
     opensInPreview(publishItem(id)) ? 'preview' : 'edit',
@@ -507,7 +510,7 @@ export function usePublishReview(
           locales: {},
           about: null,
           categories: null,
-          notes: ofNotes ?? null,
+          notes: ofNotes?.trim() ? ofNotes : null,
           fixes: getPublishFlow(id)?.edits?.fixes ?? stored?.fixes ?? null,
           version: getPublishFlow(id)?.edits?.version ?? stored?.version ?? null,
           visibility: null,
@@ -522,7 +525,10 @@ export function usePublishReview(
     const kind = ask?.item.kind
     if (!ask || !isPublishableKind(kind) || kept.current.done) return
     kept.current.wrote = true
-    const keep = store.getState().keepDraft(flow.folder)
+    const keep = store.getState().keepDraft(flow.folder, {
+      ...edits,
+      notes: kept.current.notes ?? edits.notes,
+    })
     scope
       .request('market.saveDraftEdits', {
         path: flow.folder,
@@ -536,8 +542,7 @@ export function usePublishReview(
         },
         edits: stamped(edits),
       })
-      .then(keep)
-      .catch(() => {})
+      .then(keep, () => keep(null))
   }
   // The flow holds the newest while it is open; a save can end after it closed.
   const unsavedNow = () =>
@@ -910,8 +915,10 @@ export function usePublishReview(
     try {
       await scope.request('market.discardPublishDraft', { id: draft.id })
       toast(t('marketplace:published.toast.discarded', { name: draft.manifest.name }))
-      closeFlow('discard')
+      kept.current.done = true
+      store.getState().keepDraft(flow.folder)(null)
       await store.getState().load()
+      closeFlow('discard')
       if (alive.current) goBack()
     } catch (error) {
       toast(errorMessage(error), undefined, { tone: 'warning' })
@@ -1108,9 +1115,9 @@ export function usePublishReview(
       if (flushed) return
       flushed = true
       // With everything on the listing there is nothing to keep, only a draft to empty.
-      const empty = writesLive && !Object.keys(unsavedNow()).length
-      if (empty && edits.notes == null && !edits.fixes?.length && !kept.current.wrote && !stored)
-        return
+      const empty =
+        writesLive && !edits.notes && !edits.fixes?.length && Object.keys(unsavedNow()).length === 0
+      if (empty && !kept.current.wrote && !stored) return
       saveDraft(edits)
     }
     const timer = setTimeout(flush, 600)
