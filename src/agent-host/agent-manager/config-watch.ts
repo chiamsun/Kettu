@@ -62,6 +62,7 @@ import {
 } from './options-freshness'
 import { MAX_CONCURRENT_STALE_OPTIONS_READS, OPENCODE_WATCH_DEBOUNCE_MS } from './timings'
 import type { UsageLimits } from './limits'
+import { reconcileAntigravityIdentity } from './antigravity-live'
 
 /** What it needs of the agent manager. */
 export interface ConfigWatchHost {
@@ -830,12 +831,11 @@ export class ConfigWatch {
 
   private async onAntigravityAuthChanged(slot: Slot): Promise<void> {
     if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
-    const sync = await this.host.usageLimits.syncAntigravityIdentity(slot).catch(() => null)
+    const sync = await reconcileAntigravityIdentity(this.host.usageLimits, slot)
     if (!sync || this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) {
       return
     }
     if (sync.accountSwitched) {
-      await this.host.usageLimits.releaseAfterAntigravitySwitch(slot)
       if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
       if (
         slot.signIn !== 'required' &&

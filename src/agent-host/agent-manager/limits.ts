@@ -236,7 +236,7 @@ export interface UsageLimitsHost {
 export class UsageLimits {
   private readonly turns = new ReadTurns()
 
-  constructor(readonly host: UsageLimitsHost) {}
+  constructor(private readonly host: UsageLimitsHost) {}
 
   /** Applies what a read of Cursor's usage tells of on-demand spending to the windows just read. */
   private syncCursorExtraUsage(slot: Slot, usage: VendorUsage, now: number): void {
@@ -1918,6 +1918,9 @@ export class UsageLimits {
     if (slot.runtime && this.host.hooks().liveSessions(slot.id) === 0 && slot.openings.size === 0) {
       await this.host.stopProcess(slot, runtime)
     }
+  }
+  logAntigravityReleaseError(slot: Slot, error: unknown): void {
+    this.host.deps.diagnostics.log('warn', [slot.name, agentError(error).message].join(': '))
   }
 
   /**

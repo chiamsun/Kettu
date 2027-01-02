@@ -2030,11 +2030,7 @@ export class AgentManager {
           if (connection.isClosed) {
             throw new AgentRequestError('closed', 'The agent connection closed')
           }
-          if (slot.def.id === 'antigravity') {
-            void this.usageLimits.readSignInMethod(slot).catch((error: unknown) => {
-              diagnostics.log('warn', [slot.name, agentError(error).message].join(': '))
-            })
-          }
+          void this.usageLimits.readSignInMethod(slot)
           await this.configWatch.recordStartupInitOptions(slot, runtime)
           diagnostics.event(agentId, 'ready', init.version ?? undefined)
           this.emit(slot)
@@ -5268,7 +5264,14 @@ export class AgentManager {
    * start that has launched its process, up to 30 s of `initialize`: it stops that process now.
    */
   private async stopProcess(slot: Slot, runtime?: AgentRuntime): Promise<void> {
-    if (runtime && slot.runtime !== runtime) return
+    if (runtime) {
+      if (slot.runtime !== runtime) return
+      if (slot.stopping) await slot.stopping
+      if (slot.optionsRemoval) await settledWithin(slot.optionsRemoval, REMOVAL_WAIT_MS)
+      if (slot.stopping) await slot.stopping
+      if (slot.runtime !== runtime) return
+      if (this.hooks.liveSessions(slot.id) > 0 || slot.openings.size > 0) return
+    }
     for (const timer of [slot.idleTimer, slot.progressTimer]) {
       if (timer) clearTimeout(timer)
     }
@@ -5280,10 +5283,9 @@ export class AgentManager {
     if (slot.starting && !(this.stopped && slot.launched)) await slot.starting.catch(() => {})
     // The hidden session that read the options goes before the agent does. Only its removal is
     // waited for, not a `session/new` still unanswered, whose late answer is removed anyway.
-    if (slot.optionsRemoval) await settledWithin(slot.optionsRemoval, REMOVAL_WAIT_MS)
+    if (!runtime && slot.optionsRemoval) await settledWithin(slot.optionsRemoval, REMOVAL_WAIT_MS)
     const launched = slot.launched
     if (!launched || (runtime && slot.runtime !== runtime)) return
-    if (runtime && (this.hooks.liveSessions(slot.id) > 0 || slot.openings.size > 0)) return
     slot.intentionalStop = true
     slot.state = 'stopping'
     this.emit(slot)

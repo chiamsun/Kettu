@@ -2,7 +2,6 @@
 // session of a process that is already there, so it starts nothing and no turn notices it.
 
 import { withOperationTimeout } from './auth-refresh'
-import { agentError } from './errors'
 import type { UsageLimits } from './limits'
 import type { Slot } from './slot'
 import { AGY_ACP_DEFER_COOLDOWN_MS } from './timings'
@@ -73,22 +72,16 @@ export async function reconcileAntigravityIdentity(limits: UsageLimits, slot: Sl
   const sync = await limits.syncAntigravityIdentity(slot)
   if (sync.accountSwitched || force) {
     void limits.cancelAntigravityUsage(slot)
-    const done = pending
-      ? pending.then(
-          (started) => limits.releaseAfterAntigravitySwitch(slot, runtime ?? started, false),
-          () => limits.releaseAfterAntigravitySwitch(slot, null, false),
-        )
-      : limits.releaseAfterAntigravitySwitch(slot, runtime, false)
-    const tracked = done.finally(() => {
-      if (pendingReleases.get(slot) === tracked) pendingReleases.delete(slot)
-    })
+    const target = pending?.then((started) => runtime ?? started).catch(() => null) ?? runtime
+    const tracked = Promise.all([target, pendingReleases.get(slot)])
+      .then(([observed]) => limits.releaseAfterAntigravitySwitch(slot, observed, false))
+      .catch((error: unknown) => limits.logAntigravityReleaseError(slot, error))
+      .finally(() => {
+        if (pendingReleases.get(slot) === tracked) pendingReleases.delete(slot)
+      })
     pendingReleases.set(slot, tracked)
     // A startup observer cannot await the start that is waiting for it.
-    if (pending && slot.starting === pending)
-      void tracked.catch((error: unknown) => {
-        limits.host.deps.diagnostics.log('warn', [slot.name, agentError(error).message].join(': '))
-      })
-    else await tracked
+    if (!pending || slot.starting !== pending) await tracked
   } else if (!slot.starting) await pendingReleases.get(slot)
   return sync
 }
