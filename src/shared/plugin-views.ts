@@ -418,9 +418,9 @@ export interface PluginViewPlace {
   about?: PluginViewAbout
 }
 
-/** A slot's subject belongs to its root; opened views keep only the surrounding context. */
-export function scopePluginViewPlace(place: PluginViewPlace, isRoot: boolean): PluginViewPlace {
-  if (isRoot || place.about === undefined) return place
+/** A slot's subject belongs to its view ID, including when that view opens itself. */
+export function scopePluginViewPlace(place: PluginViewPlace, isRootView: boolean): PluginViewPlace {
+  if (isRootView || place.about === undefined) return place
   return {
     ...(place.sessionId !== undefined ? { sessionId: place.sessionId } : {}),
     ...(place.projectPath !== undefined ? { projectPath: place.projectPath } : {}),

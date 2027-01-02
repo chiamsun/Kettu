@@ -4,20 +4,23 @@ import { scopePluginViewPlace, type PluginViewPlace } from './plugin-views'
 describe('plugin view place scoping', () => {
   const about = { kind: 'card', entry: 'usage' } as const
 
-  it('keeps the root subject and original reference', () => {
-    const place = { about, sessionId: 'session', projectPath: '/project' }
-    expect(scopePluginViewPlace(place, true)).toBe(place)
-    expect(place.about).toBe(about)
-  })
+  it.each([{ stack: ['card'] }, { stack: ['card', 'card'] }, { stack: ['card', 'home', 'card'] }])(
+    'keeps the subject and reference when the root view recurs: $stack',
+    ({ stack }) => {
+      const place = { about, sessionId: 'session', projectPath: '/project' }
+      expect(scopePluginViewPlace(place, stack.at(-1) === stack[0])).toBe(place)
+      expect(place.about).toBe(about)
+    },
+  )
 
-  it('keeps an ordinary view place by reference at any depth', () => {
+  it('keeps a subject-free place by reference for either view identity', () => {
     for (const place of [{}, { sessionId: 'session' }, { projectPath: '/project' }]) {
       expect(scopePluginViewPlace(place, true)).toBe(place)
       expect(scopePluginViewPlace(place, false)).toBe(place)
     }
   })
 
-  it('removes the subject from a child and keeps surrounding context', () => {
+  it('removes the subject from a different view and keeps surrounding context', () => {
     const place = { about, sessionId: 'session', projectPath: '/project' }
     const scoped = scopePluginViewPlace(place, false)
     expect(scoped).toEqual({ sessionId: 'session', projectPath: '/project' })
