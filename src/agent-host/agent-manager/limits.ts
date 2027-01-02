@@ -1910,10 +1910,7 @@ export class UsageLimits {
     return observed.sourceKey
   }
 
-  /**
-   * Releases idle sessions and their stale Antigravity process after an account switch. An observed
-   * runtime restricts the stop after session cleanup to that process, leaving replacements alone.
-   */
+  /** Releases idle sessions after a switch; an observed runtime protects replacements. */
   async releaseAfterAntigravitySwitch(slot: Slot, runtime?: AgentRuntime): Promise<void> {
     void this.cancelAntigravityUsage(slot)
     await this.host.hooks().accountChanged(slot.id)
@@ -2061,11 +2058,7 @@ export class UsageLimits {
     slot.agyAcceptedEmail = this.sharedAntigravityEmail(slot)
   }
 
-  /**
-   * The account the default Antigravity agent's shared sign-in was changed to outside Kettu, until
-   * the user accepts it with `accept`; null when it is the one they know. An agent with a sign-in
-   * of its own never has one. Clients ask before they send a message.
-   */
+  /** Returns a changed shared account until accepted; clients ask before sending a message. */
   async checkSharedAccount(agentId: AgentId, accept?: string): Promise<string | null> {
     const slot = this.host.registeredSlot(agentId)
     if (!this.sharesAntigravitySignIn(slot) || this.host.isDisabled(agentId)) return null
@@ -2097,17 +2090,24 @@ export class UsageLimits {
   /** Reads external identity changes and releases their idle runtime after startup settles. */
   async readSignInMethod(slot: Slot): Promise<string | null> {
     const runtime = slot.runtime
+    const pending = slot.starting
     const sync = await this.syncAntigravityIdentity(slot)
-    if (sync.accountSwitched && slot.runtime === runtime) {
-      const release = () =>
-        slot.runtime === runtime
-          ? this.releaseAfterAntigravitySwitch(slot, runtime ?? undefined)
+    if (sync.accountSwitched) {
+      const release = (target: AgentRuntime | null) =>
+        slot.runtime === target
+          ? this.releaseAfterAntigravitySwitch(slot, target ?? undefined)
           : undefined
-      if (slot.starting) {
-        void slot.starting.then(release, release).catch((error: unknown) => {
-          this.host.deps.diagnostics.log('warn', agentError(error).message)
-        })
-      } else await release()
+      if (pending) {
+        const done = pending.then(
+          (started) => release(runtime ?? started),
+          () => release(null),
+        )
+        if (slot.starting !== pending) await done
+        else
+          void done.catch((error: unknown) => {
+            this.host.deps.diagnostics.log('warn', agentError(error).message)
+          })
+      } else await release(runtime)
     }
     return sync.method
   }

@@ -525,6 +525,93 @@ describe('Batch 2 harness auth and config sync', () => {
     expect(h.launches()).toBe(2)
   })
 
+  it.each(['same-start', 'replacement', 'pending'] as const)(
+    'releases Antigravity when list overlaps initialization (%s)',
+    async (outcome) => {
+      const initializing = Promise.withResolvers<void>()
+      const initialized = Promise.withResolvers<void>()
+      const h = await createProcessHarness({
+        def: ANTIGRAVITY,
+        version: '1.5.32',
+        runProgram: vi.fn().mockRejectedValue(new Error('unexpected usage probe')),
+        createConnection: () =>
+          ({
+            closed: new Promise<void>(() => {}),
+            isClosed: false,
+            initialize: async () => {
+              initializing.resolve()
+              await initialized.promise
+              return {
+                name: 'Antigravity',
+                version: '1.5.32',
+                capabilities: BASE_CAPS,
+                authMethods: [],
+                raw: {},
+              }
+            },
+            close: () => {},
+          }) as unknown as AgentConnection,
+      })
+      track(h.agents)
+      await h.agents.list()
+      const slot = (h.agents as unknown as { slot(id: string): Slot }).slot('antigravity')
+      const limits = (h.agents as unknown as { usageLimits: UsageLimits }).usageLimits
+      const sync = vi.spyOn(limits, 'syncAntigravityIdentity').mockResolvedValue({
+        method: null,
+        accountSwitched: false,
+      })
+      const release = vi.spyOn(limits, 'releaseAfterAntigravitySwitch')
+      const start = h.agents.ensureReady(slot.id)
+      await initializing.promise
+      const identityRead = Promise.withResolvers<void>()
+      const changed = Promise.withResolvers<{ method: null; accountSwitched: boolean }>()
+      sync.mockImplementationOnce(() => {
+        identityRead.resolve()
+        return changed.promise
+      })
+      const listing = h.agents.list()
+      try {
+        await identityRead.promise
+        expect(slot.runtime).toBeNull()
+        expect(slot.starting).not.toBeNull()
+        if (outcome === 'pending') {
+          changed.resolve({ method: null, accountSwitched: true })
+          await listing
+          expect(release).not.toHaveBeenCalled()
+          expect(h.stops()).toBe(0)
+        }
+        initialized.resolve()
+        const started = await start
+        if (outcome !== 'pending') expect(slot.runtime).toBe(started)
+        expect(slot.starting).toBeNull()
+        let replacement: typeof started | null = null
+        if (outcome === 'replacement') {
+          await slot.launched!.stop({ quitting: false })
+          replacement = await h.agents.ensureReady(slot.id)
+          expect(replacement).not.toBe(started)
+          expect(slot.runtime).toBe(replacement)
+        }
+        changed.resolve({ method: null, accountSwitched: true })
+        await listing
+        if (outcome === 'pending') {
+          await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(1))
+          await Promise.all(release.mock.results.map((result) => result.value))
+        }
+        expect(slot.runtime).toBe(replacement)
+        expect(h.stops()).toBe(1)
+        expect(h.launches()).toBe(outcome === 'replacement' ? 2 : 1)
+        expect(release).toHaveBeenCalledTimes(outcome === 'replacement' ? 0 : 1)
+        await h.agents.list()
+        expect(slot.runtime).toBe(replacement)
+        expect(h.stops()).toBe(1)
+      } finally {
+        initialized.resolve()
+        changed.resolve({ method: null, accountSwitched: false })
+        await Promise.all([start, listing])
+      }
+    },
+  )
+
   it('releases Antigravity after a pending startup without waiting on itself', async () => {
     const h = await readyAntigravity()
     const startup = Promise.withResolvers<typeof h.runtime>()
