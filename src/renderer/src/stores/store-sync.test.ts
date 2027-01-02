@@ -364,6 +364,183 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
     vi.unstubAllGlobals()
   })
 
+  describe('compact suggestion renderer boundary (#15111)', () => {
+    async function fixture(status: 'ready' | 'running' = 'ready') {
+      const threads = await import('./threads')
+      const frames = await import('./frame-batch')
+      const id = 'compact-suggestion'
+      const snapshot = makeSnapshot(id, 1)
+      snapshot.session.status = status
+      snapshot.session.suggestion = 'Run targeted tests'
+      hostMock.mockImplementation(async (method: string) => {
+        if (method === 'sessions.open' || method === 'sessions.snapshot') return snapshot
+        return { itemId: 'queued-compact' }
+      })
+      threads.keepWatched([id])
+      await threads.focusSession(id)
+      let seq = 1
+      const suggestion = () =>
+        threads.useThreadsStore.getState().replicas[id]!.state!.session.suggestion
+      const batch = (...patches: import('@shared/thread').Patch[]) => {
+        threads.receiveBatch({ sessionId: id, seq: ++seq, patches })
+        frames.flushFrame('all')
+      }
+      const content = (text: string): UserContent[] => [{ type: 'text', text }]
+      const echo = (text: string): import('@shared/thread').Patch => ({
+        op: 'entry.add',
+        entry: {
+          kind: 'user',
+          id: 'echo-' + seq + '-' + text,
+          content: content(text),
+          at: Date.now(),
+        },
+      })
+      const recommend = (text: string): import('@shared/thread').Patch => ({
+        op: 'session.update',
+        changes: { suggestion: text },
+      })
+      return { threads, id, content, echo, batch, recommend, suggestion }
+    }
+
+    it.each(['/compact', '  /CoMpAcT retain decisions'])(
+      'keeps the suggestion while sending %s and settling its echo',
+      async (text) => {
+        const fx = await fixture()
+        fx.threads.showSending(fx.id, fx.content(text))
+        expect(fx.suggestion()).toBe('Run targeted tests')
+        fx.batch(fx.echo(text))
+        expect(fx.suggestion()).toBe('Run targeted tests')
+        expect(fx.threads.useThreadsStore.getState().replicas[fx.id]!.state!.order).not.toEqual(
+          expect.arrayContaining([expect.stringMatching(/^sending-/)]),
+        )
+      },
+    )
+
+    it('keeps a suggestion received before a compact echo', async () => {
+      const fx = await fixture()
+      fx.threads.showSending(fx.id, fx.content('/compact'))
+      fx.batch(fx.recommend('Inspect the result'), fx.echo('/compact'))
+      expect(fx.suggestion()).toBe('Inspect the result')
+    })
+
+    it.each(['ready', 'running'] as const)(
+      'keeps queued compact suggestions and accepts later recommendations (%s)',
+      async (status) => {
+        const fx = await fixture(status)
+        const release = fx.threads.suppressSuggestion(fx.id, fx.content('/compact'))
+        expect(fx.suggestion()).toBe('Run targeted tests')
+        await hostMock('sessions.queue', { sessionId: fx.id, content: fx.content('/compact') })
+        fx.batch(fx.recommend('Inspect the queued result'))
+        expect(fx.suggestion()).toBe('Inspect the queued result')
+        release()
+        fx.batch(fx.recommend('Continue the work'))
+        expect(fx.suggestion()).toBe('Continue the work')
+      },
+    )
+
+    it.each(['Continue', '/compactor', '/clear'])(
+      'immediately clears ordinary sending content (%s)',
+      async (text) => {
+        const fx = await fixture()
+        fx.threads.showSending(fx.id, fx.content(text))
+        expect(fx.suggestion()).toBeNull()
+        fx.batch(fx.recommend('Too early'), fx.echo(text))
+        expect(fx.suggestion()).toBeNull()
+      },
+    )
+
+    it.each(['ready', 'running'] as const)(
+      'suppresses ordinary queued messages until the request settles (%s)',
+      async (status) => {
+        const fx = await fixture(status)
+        const release = fx.threads.suppressSuggestion(fx.id, fx.content('Continue'))
+        expect(fx.suggestion()).toBeNull()
+        fx.batch(fx.recommend('Too early'))
+        expect(fx.suggestion()).toBeNull()
+        release()
+        fx.batch(fx.recommend('Next business step'))
+        expect(fx.suggestion()).toBe('Next business step')
+      },
+    )
+
+    it.each([true, false])(
+      'settles mixed echoes with a newer suggestion (compact first=%s)',
+      async (first) => {
+        const fx = await fixture()
+        for (const text of first ? ['/compact', 'Continue'] : ['Continue', '/compact']) {
+          fx.threads.showSending(fx.id, fx.content(text))
+        }
+        expect(fx.suggestion()).toBeNull()
+        const business = fx.echo('Continue')
+        const compact = fx.echo('/compact')
+        fx.batch(
+          ...(first
+            ? [compact, business, fx.recommend('Fresh step')]
+            : [business, fx.recommend('Fresh step'), compact]),
+        )
+        expect(fx.suggestion()).toBe('Fresh step')
+      },
+    )
+
+    it.each([true, false])(
+      'settles a business echo while compact remains pending (fresh=%s)',
+      async (fresh) => {
+        const fx = await fixture()
+        fx.threads.showSending(fx.id, fx.content('Continue'))
+        fx.threads.showSending(fx.id, fx.content('/compact'))
+        fx.batch(
+          ...(fresh
+            ? [fx.echo('Continue'), fx.recommend('New step')]
+            : [fx.recommend('Old step'), fx.echo('Continue')]),
+        )
+        expect(fx.suggestion()).toBe(fresh ? 'New step' : null)
+        fx.batch(fx.echo('/compact'))
+        expect(fx.suggestion()).toBe(fresh ? 'New step' : null)
+      },
+    )
+
+    it('clears a recommendation before the business echo in a mixed batch', async () => {
+      const fx = await fixture()
+      fx.threads.showSending(fx.id, fx.content('Continue'))
+      fx.threads.showSending(fx.id, fx.content('/compact'))
+      fx.batch(fx.recommend('Stale step'), fx.echo('Continue'), fx.echo('/compact'))
+      expect(fx.suggestion()).toBeNull()
+    })
+
+    it('treats compact plus business blocks as a business message', async () => {
+      const fx = await fixture()
+      const mixed = [...fx.content('/compact'), ...fx.content('Fix the bug')]
+      const release = fx.threads.suppressSuggestion(fx.id, mixed)
+      expect(fx.suggestion()).toBeNull()
+      release(true)
+      expect(fx.suggestion()).toBe('Run targeted tests')
+      fx.threads.showSending(fx.id, mixed)
+      expect(fx.suggestion()).toBeNull()
+    })
+
+    it('preserves default switch, reopen and delegation suppression', async () => {
+      const fx = await fixture()
+      const release = fx.threads.suppressSuggestion(fx.id)
+      expect(fx.suggestion()).toBeNull()
+      fx.batch(fx.recommend('Too early'))
+      expect(fx.suggestion()).toBeNull()
+      release()
+      fx.batch(fx.recommend('New agent step'))
+      expect(fx.suggestion()).toBe('New agent step')
+    })
+
+    it('restores an ordinary failed send but does not roll back a compact recommendation', async () => {
+      const fx = await fixture()
+      const cancel = fx.threads.showSending(fx.id, fx.content('Continue'))
+      cancel({ restoreSuggestion: true })
+      expect(fx.suggestion()).toBe('Run targeted tests')
+      const compact = fx.threads.showSending(fx.id, fx.content('/compact'))
+      fx.batch(fx.recommend('New step'))
+      compact({ restoreSuggestion: true })
+      expect(fx.suggestion()).toBe('New step')
+    })
+  })
+
   describe('proxy health store lifecycle & dismissal reset', () => {
     it('tracks unreachable proxy, clears dismissal on recovery or endpoint change, and keeps outage suppression active', async () => {
       const { dismissProxyHealthNotice, proxyNoticeKey, receiveProxyHealth, useProxyHealthStore } =

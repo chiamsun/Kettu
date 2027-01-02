@@ -4,7 +4,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MotionGlobalConfig } from 'motion/react'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentId, SessionProviderView, SessionView } from '@shared/thread'
 import { TooltipProvider } from '@renderer/components/ui/tooltip'
 import { sendToSession } from '@renderer/features/artifacts/send-targets'
@@ -369,5 +369,129 @@ describe('#12510 composer surfaces explicit wait reason and placeholder when pen
     act(() => setPendingSwitch(SESSION, null))
     await settle()
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+})
+
+describe('compact suggestion composer sends (#15111)', () => {
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    const { forgetSession } = await import('@renderer/stores/threads')
+    forgetSession(SESSION)
+  })
+
+  const suggestion = () => useThreadsStore.getState().replicas[SESSION]!.state!.session.suggestion
+
+  async function send(text: string, status: 'ready' | 'running') {
+    seedSession({ status, suggestion: 'Run targeted tests' })
+    useThreadsStore.setState((s) => ({
+      replicas: {
+        ...s.replicas,
+        [SESSION]: { ...s.replicas[SESSION]!, seq: 1, older: null, gap: null },
+      },
+    }))
+    let answer!: (value: unknown) => void
+    requestOverride = (method) =>
+      method === 'sessions.queue'
+        ? new Promise((resolve) => {
+            answer = resolve
+          })
+        : undefined
+    writeDraft(SESSION, text)
+    const view = render(
+      <TooltipProvider>
+        <Composer
+          sessionId={SESSION}
+          agentName="Claude Code"
+          trayAgentId={CLAUDE}
+          trayHostId={null}
+        />
+      </TooltipProvider>,
+    )
+    await settle()
+    const button = view.container.querySelector<HTMLButtonElement>(
+      '[data-kettu-slot="composer-send"]',
+    )!
+    expect(button.disabled).toBe(false)
+    act(() => button.click())
+    await waitFor(() =>
+      expect(calls.filter((call) => call.method === 'sessions.queue')).toHaveLength(1),
+    )
+    const params = calls.find((call) => call.method === 'sessions.queue')!.params as {
+      content: import('@shared/thread').UserContent[]
+    }
+    expect(params.content).toEqual([{ type: 'text', text }])
+    return { answer, content: params.content }
+  }
+
+  async function patch(...patches: import('@shared/thread').Patch[]) {
+    const { receiveBatch } = await import('@renderer/stores/threads')
+    const { flushFrame } = await import('@renderer/stores/frame-batch')
+    act(() => {
+      const seq = useThreadsStore.getState().replicas[SESSION]!.seq + 1
+      receiveBatch({ sessionId: SESSION, seq, patches })
+      flushFrame('all')
+    })
+  }
+
+  it.each(['ready', 'running'] as const)(
+    'keeps compact recommendations through the actual send button (%s)',
+    async (status) => {
+      const suppress = vi.spyOn(await import('@renderer/stores/threads'), 'suppressSuggestion')
+      const sent = await send('/compact', status)
+      expect(suppress).not.toHaveBeenCalled()
+      expect(suggestion()).toBe('Run targeted tests')
+      await patch({ op: 'session.update', changes: { suggestion: 'Inspect the compacted result' } })
+      expect(suggestion()).toBe('Inspect the compacted result')
+      await act(async () => sent.answer({ itemId: status === 'running' ? 'queued-compact' : null }))
+      await patch({
+        op: 'entry.add',
+        entry: { kind: 'user', id: 'compact-echo', content: sent.content, at: Date.now() },
+      })
+      expect(suggestion()).toBe('Inspect the compacted result')
+      await patch({ op: 'session.update', changes: { suggestion: 'Next business step' } })
+      expect(suggestion()).toBe('Next business step')
+    },
+  )
+
+  it.each(['ready', 'running'] as const)(
+    'clears business recommendations through the actual send button (%s)',
+    async (status) => {
+      const sent = await send('Fix the bug', status)
+      expect(suggestion()).toBeNull()
+      await act(async () =>
+        sent.answer({ itemId: status === 'running' ? 'queued-business' : null }),
+      )
+      await patch({
+        op: 'entry.add',
+        entry: { kind: 'user', id: 'business-echo', content: sent.content, at: Date.now() },
+      })
+      expect(suggestion()).toBeNull()
+      await patch({ op: 'session.update', changes: { suggestion: 'Inspect the fix' } })
+      expect(suggestion()).toBe('Inspect the fix')
+    },
+  )
+
+  it('clears recommendations when compact is sent as an agent handover', async () => {
+    seedSession({ suggestion: 'Run targeted tests' })
+    setPendingSwitch(SESSION, { agentId: CODEX, values: {}, summarize: false })
+    writeDraft(SESSION, '/compact')
+    const view = render(
+      <TooltipProvider>
+        <Composer
+          sessionId={SESSION}
+          agentName="Claude Code"
+          trayAgentId={CLAUDE}
+          trayHostId={null}
+        />
+      </TooltipProvider>,
+    )
+    await settle()
+    act(() =>
+      view.container.querySelector<HTMLButtonElement>('[data-kettu-slot="composer-send"]')!.click(),
+    )
+    await waitFor(() =>
+      expect(calls.some((call) => call.method === 'sessions.switchAgent')).toBe(true),
+    )
+    expect(suggestion()).toBeNull()
   })
 })

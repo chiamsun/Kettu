@@ -4,17 +4,11 @@ import { decideForkSuggestion } from '@shared/prompt-suggestions'
 import { randomUUID } from 'node:crypto'
 import { isExternalAgent } from '@shared/agents'
 import { limitsHoldingModel, limitLevel } from '@shared/plan-limits'
-import {
-  type SessionView,
-  type ConfigOption,
-  harnessOf,
-  type StopReason,
-  type Patch,
-} from '@shared/thread'
+import { type SessionView, type ConfigOption, harnessOf, type StopReason } from '@shared/thread'
 import type { AgentRuntime } from '../agent-manager/deps'
 import type { SideAnswerEvents, SideAnswer } from '../connection'
 import { logText } from '../localized-error'
-import { isCompactCommand } from '../context-overflow'
+import { isCompactCommand, type Patch } from '@shared/thread'
 import type { SessionRecord } from '../storage'
 import {
   type AgySuggestMode,

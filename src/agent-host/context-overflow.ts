@@ -4,6 +4,7 @@
 
 import {
   harnessOf,
+  isCompactCommand as sharedCompactCommand,
   type AgentId,
   type SessionUsage,
   type SlashCommand,
@@ -46,8 +47,6 @@ const OVERFLOW_PATTERNS: readonly RegExp[] = [
   /\bmaximum\s+prompt\s+length\b/i,
 ]
 
-const COMPACT_COMMAND = /^\s*\/compact(?:\s|$)/i
-
 /** Whether a session's reported context usage has reached or exceeded 100% of its window. */
 export function isContextWindowFull(
   usage: Pick<SessionUsage, 'used' | 'size' | 'pending'> | null | undefined,
@@ -63,8 +62,7 @@ export function isContextWindowFull(
 
 /** Whether a prompt opens with `/compact` (alone or with summarization instructions). */
 export function isCompactCommand(content: readonly (UserContent | PromptBlock)[]): boolean {
-  const first = content[0]
-  return first?.type === 'text' && COMPACT_COMMAND.test(first.text)
+  return sharedCompactCommand(content)
 }
 
 /** Whether the session's harness supports an agent-native `/compact` slash command. */

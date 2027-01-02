@@ -1,6 +1,13 @@
 // Kettu's own session and thread model, shared by the agent host and the renderer.
 // It never imports ACP types; only the mapper in src/agent-host/acp/ does.
 
+/** A standalone compaction request, optionally with summarization instructions. */
+export function isCompactCommand(content: readonly { type: string; text?: string }[]): boolean {
+  if (content.length !== 1) return false
+  const first = content[0]
+  return first?.type === 'text' && /^\s*\/compact(?:\s|$)/i.test(first.text ?? '')
+}
+
 import {
   booleanConfigValue,
   isConfigValue,

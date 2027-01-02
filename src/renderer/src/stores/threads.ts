@@ -10,6 +10,7 @@ import {
   coalescePatches,
   hasToolDigest,
   insertEntriesBefore,
+  isCompactCommand,
   isOptimisticSendingId,
   isValidEntryId,
   prependEntries,
@@ -2042,7 +2043,11 @@ function hasSuggestionAfter(patches: readonly Patch[], index: number): boolean {
  * thread entry (such as an agent switch) is in flight. Call the returned function with `true`
  * when the send fails to restore the cleared suggestion if it was not superseded meanwhile.
  */
-export function suppressSuggestion(sessionId: string): (restore?: boolean) => void {
+export function suppressSuggestion(
+  sessionId: string,
+  content: UserContent[] = [],
+): (restore?: boolean) => void {
+  if (isCompactCommand(content)) return () => undefined
   const replica = useThreadsStore.getState().replicas[sessionId]
   const hold: SuggestionHold = {
     clearedSuggestion: replica?.state?.session.suggestion ?? null,
@@ -2146,7 +2151,7 @@ interface MatchedEchoes {
   entries: Set<UserEntry>
   settledIds: string[]
   remaining: Sending[]
-  /** Index of the last patch in the batch that matched a pending optimistic send, or -1. */
+  /** Index of the last matched business-message echo, or -1 for compaction alone. */
   lastEchoIndex: number
 }
 
@@ -2179,7 +2184,7 @@ function matchBatchEchoes(batch: PatchBatch): MatchedEchoes {
     if (gone) {
       entries.add(echo)
       settledIds.push(gone.entry.id)
-      lastEchoIndex = i
+      if (!isCompactCommand(echo.content)) lastEchoIndex = i
     }
     if (remaining.length === 0) break
   }
@@ -2196,17 +2201,15 @@ function applySettledSending(
   for (const id of matched.settledIds) state = withoutEntry(state, id)
   if (matched.remaining.length === 0) {
     sending.delete(sessionId)
-    if (
-      matched.lastEchoIndex >= 0 &&
-      state.session.suggestion != null &&
-      !hasSuggestionAfter(patches, matched.lastEchoIndex)
-    ) {
+    if (matched.lastEchoIndex >= 0 && !hasSuggestionAfter(patches, matched.lastEchoIndex)) {
       state = withClearedSuggestion(state)
     }
     if (suggestionHolds.has(sessionId)) state = withClearedSuggestion(state)
     return state
   }
   sending.set(sessionId, matched.remaining)
+  if (matched.lastEchoIndex >= 0 && !hasSuggestionAfter(patches, matched.lastEchoIndex))
+    state = withClearedSuggestion(state)
   return withSending(sessionId, state)
 }
 
@@ -2241,24 +2244,18 @@ function settleSnapshot(sessionId: string, state: ThreadState): ThreadState {
 /** `state` with the messages still sending at its end, in the order they were sent. */
 function withSending(sessionId: string, state: ThreadState): ThreadState {
   const list = sending.get(sessionId) ?? []
-  const clearSuggestion = list.length > 0 && state.session.suggestion != null
+  if (list.some(({ entry }) => !isCompactCommand(entry.content)))
+    state = withClearedSuggestion(state)
   const ids = new Set(list.map((item) => item.entry.id))
   const tail = state.order.slice(state.order.length - list.length)
   const entriesUnchanged = list.every(
     (item, i) => tail[i] === item.entry.id && state.byId[item.entry.id] === item.entry,
   )
-  if (entriesUnchanged && !clearSuggestion) return state
-  const session = clearSuggestion ? { ...state.session, suggestion: null } : state.session
-  if (entriesUnchanged) {
-    const next = { ...state, session }
-    shareSignatureSlot(state, next)
-    return next
-  }
+  if (entriesUnchanged) return state
   const byId = { ...state.byId }
   for (const item of list) byId[item.entry.id] = item.entry
   return {
     ...state,
-    session,
     byId,
     order: [...state.order.filter((id) => !ids.has(id)), ...list.map((item) => item.entry.id)],
   }
