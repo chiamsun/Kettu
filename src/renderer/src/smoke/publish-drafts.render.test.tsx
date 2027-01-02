@@ -15,8 +15,17 @@ import { applyLanguage } from '@renderer/lib/i18n'
 import type { HostRequest } from '@renderer/lib/host'
 import { endPublishFlow, openPublishReview } from '@renderer/features/marketplace/publish-flow'
 import { PublishReviewPage } from '@renderer/features/marketplace/publish-review'
+import {
+  getPublishFlow,
+  usePublishFlow,
+  type PublishFlow,
+} from '@renderer/features/marketplace/publish-flow'
+import { usePublishReview } from '@renderer/features/marketplace/publish-review-state'
+import { MarketPublishEntry } from '@renderer/features/session/entries/market-publish-entry'
+import { useThreadsStore } from '@renderer/stores/threads'
+import { useViewStore } from '@renderer/stores/view'
 import { HostScopeContext, LOCAL_SCOPE } from '@renderer/stores/host-scope'
-import { publishedStore } from '@renderer/stores/market-published'
+import { publishedStore, type PublishedStoreHook } from '@renderer/stores/market-published'
 import { seedStores, settle } from './fixtures'
 
 const FOLDER = '/Users/me/skills/pr-description'
@@ -93,6 +102,9 @@ let answers: Record<string, (params: never) => unknown> = {}
 let requests: { method: string; params: unknown }[] = []
 let hosts = 0
 let flow: string | null = null
+let activeStore: PublishedStoreHook
+let activePublished: MarketPublished
+let activeHost: string
 
 const request = ((method: string, params: unknown) => {
   requests.push({ method, params })
@@ -104,7 +116,12 @@ const request = ((method: string, params: unknown) => {
 const sent = (method: string) =>
   requests.filter((each) => each.method === method).map((each) => each.params)
 
-async function openPage(edits?: PublishDraftEdits, open = plan): Promise<() => void> {
+async function openPage(
+  edits?: PublishDraftEdits,
+  open = plan,
+  pending?: Promise<MarketPublished>,
+  draftId: string | null = null,
+): Promise<() => void> {
   const published: MarketPublished = {
     account: ACCOUNT,
     mine: { publisher: null, listings: [listing], storage: { bytes: 0, limit: 1 } },
@@ -135,9 +152,12 @@ async function openPage(edits?: PublishDraftEdits, open = plan): Promise<() => v
     origins: {},
   }
   const hostId = `publish-drafts-${++hosts}`
-  publishedStore(hostId, request).setState({ account: ACCOUNT, published })
-  answers['market.published'] = () => published
-  const id = openPublishReview({ folder: FOLDER, label: null, draftId: null, plan: open })
+  activeStore = publishedStore(hostId, request)
+  activeStore.setState({ account: ACCOUNT, published: pending ? null : published })
+  activePublished = published
+  activeHost = hostId
+  answers['market.published'] = () => pending ?? published
+  const id = openPublishReview({ folder: FOLDER, label: null, draftId, plan: open })
   flow = id
   const page = render(
     <HostScopeContext.Provider value={{ ...LOCAL_SCOPE, hostId, request }}>
@@ -382,5 +402,303 @@ describe('the README of a first publish', () => {
     await pickLanguage(/简体中文/)
     await click('button', 'Let an agent write the description')
     expect(sent('market.writeListing').at(-1)).toMatchObject({ task: 'readme', language: 'en' })
+  })
+})
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes
+    reject = no
+  })
+  return { promise, resolve, reject }
+}
+
+const firstPublish: PublishPlan = {
+  ...plan,
+  ask: { ...plan.ask!, listingId: null, previous: null, version: '1.0.0' },
+  about: 'The README in the folder',
+}
+
+// Uses the same subscribed flow and production review hook as ReviewBody, exposing readiness
+// and notes while the real page's publish panel is disabled during the initial read.
+function ReviewControls({ id }: { id: string }) {
+  const current = usePublishFlow(id)
+  return current ? <ControlsBody current={current} /> : null
+}
+
+function ControlsBody({ current }: { current: PublishFlow }) {
+  const review = usePublishReview(current, { leave() {}, published() {} })
+  return (
+    <>
+      <input
+        aria-label="Review notes"
+        value={review.notes}
+        onChange={(event) => review.writeNotes(event.target.value)}
+      />
+      <button disabled={!review.ready} onClick={() => void review.publish()}>
+        Send version
+      </button>
+      <output aria-label="Visibility">{review.visibility}</output>
+      <button onClick={() => void review.discardDraft()}>Discard draft</button>
+    </>
+  )
+}
+
+function controls(id = flow!) {
+  return render(
+    <HostScopeContext.Provider value={{ ...LOCAL_SCOPE, hostId: activeHost, request }}>
+      <ReviewControls id={id} />
+    </HostScopeContext.Provider>,
+  )
+}
+
+async function writeNotes(value: string) {
+  await act(async () =>
+    fireEvent.change(screen.getByRole('textbox', { name: 'Review notes' }), { target: { value } }),
+  )
+  await settle()
+}
+
+describe('#14974 release notes and initial draft reads', () => {
+  it.each([undefined, ''] as const)(
+    'carries ReadyCard notes through checkFolder and publish, with edit %j',
+    async (edit) => {
+      const close = await openPage()
+      close()
+      endPublishFlow(flow!)
+      flow = null
+      const sessionId = 'notes-session'
+      const entryId = 'publish-entry'
+      useThreadsStore.setState({
+        replicas: {
+          [sessionId]: {
+            state: {
+              byId: {
+                [entryId]: {
+                  ...plan.ask!,
+                  id: entryId,
+                  kind: 'market_publish',
+                  outcome: null,
+                  notes: 'Notes from the agent',
+                },
+              },
+            },
+          },
+        },
+      } as never)
+      const card = render(
+        <MarketPublishEntry sessionId={sessionId} entryId={entryId} agentName="Publisher" />,
+      )
+      await click('button', 'Take a look')
+      const main = useViewStore.getState().main
+      expect(main.kind).toBe('marketplace')
+      const id = (main as { item: string }).item.replace(/^publish:/, '')
+      // Resolve the ID from the production view key, whose prefix is intentionally opaque here.
+      const opened =
+        getPublishFlow(id) ?? getPublishFlow((main as { item: string }).item.split('/').at(-1)!)
+      expect(opened?.agentAsk?.notes).toBe('Notes from the agent')
+      flow = opened!.id
+      card.unmount()
+      answers['market.checkFolder'] = () => plan
+      answers['market.answerPublish'] = () => ({})
+      controls()
+      await settle()
+      expect(sent('market.checkFolder')).toMatchObject([{ path: FOLDER }])
+      expect(
+        (screen.getByRole('textbox', { name: 'Review notes' }) as HTMLInputElement).value,
+      ).toBe('Notes from the agent')
+      if (edit !== undefined) await writeNotes(edit)
+      await click('button', 'Send version')
+      expect(sent('market.answerPublish').at(-1)).toMatchObject({
+        sessionId,
+        entryId,
+        decision: 'confirm',
+        notes: edit ?? 'Notes from the agent',
+      })
+    },
+  )
+
+  it.each(['success', 'failure'])(
+    'starts its own draft read and enables Publish after %s',
+    async (result) => {
+      const pending = deferred<MarketPublished>()
+      await openPage(undefined, plan, pending.promise)
+      expect(sent('market.published')).toHaveLength(1)
+      expect(
+        (screen.getByRole('button', { name: 'Publish 1.1.0' }) as HTMLButtonElement).disabled,
+      ).toBe(true)
+      await act(async () => {
+        if (result === 'success') pending.resolve(activePublished)
+        else pending.reject(new Error('offline'))
+      })
+      await settle()
+      expect(activeStore.getState().settled).toBe(true)
+      expect(
+        (screen.getByRole('button', { name: 'Publish 1.1.0' }) as HTMLButtonElement).disabled,
+      ).toBe(false)
+      await pause()
+      expect(sent('market.published')).toHaveLength(1)
+    },
+  )
+
+  it('waits for disk fields and then saves the current notes without a stale closure', async () => {
+    const pending = deferred<MarketPublished>()
+    const saved = {
+      ...oldEdits,
+      about: 'Disk README',
+      categories: ['coding'],
+      fixes: ['issue'],
+      version: '1.0.0',
+      visibility: 'link' as const,
+    }
+    const close = await openPage(saved, firstPublish, pending.promise)
+    close()
+    const mounted = controls()
+    await writeNotes('Initial edit')
+    await pause()
+    await writeNotes('Newest edit')
+    await pause()
+    expect(sent('market.saveDraftEdits')).toEqual([])
+    await act(async () => pending.resolve(activePublished))
+    await pause()
+    expect(sent('market.saveDraftEdits')).toHaveLength(1)
+    expect(sent('market.saveDraftEdits')[0]).toMatchObject({
+      edits: {
+        about: 'Disk README',
+        categories: ['coding'],
+        fixes: ['issue'],
+        version: '1.0.0',
+        visibility: 'link',
+        notes: 'Newest edit',
+      },
+    })
+    expect(screen.getByLabelText('Visibility').textContent).toBe('link')
+    mounted.unmount()
+    expect(sent('market.saveDraftEdits')).toHaveLength(1)
+  })
+
+  it('keeps a pending edit in the flow on unmount and saves it after reopening', async () => {
+    const pending = deferred<MarketPublished>()
+    const close = await openPage(oldEdits, firstPublish, pending.promise)
+    close()
+    const mounted = controls()
+    await writeNotes('Before closing')
+    mounted.unmount()
+    await act(async () => pending.resolve(activePublished))
+    await pause()
+    expect(sent('market.saveDraftEdits')).toEqual([])
+    controls()
+    await pause()
+    expect(sent('market.saveDraftEdits').at(-1)).toMatchObject({
+      edits: { notes: 'Before closing', about: oldEdits.about },
+    })
+  })
+
+  it('retries a failed snapshot after a new edit without looping on failure', async () => {
+    const pending = deferred<MarketPublished>()
+    const close = await openPage(undefined, firstPublish, pending.promise)
+    close()
+    controls()
+    await act(async () => pending.reject(new Error('offline')))
+    await pause()
+    expect(sent('market.published')).toHaveLength(1)
+    answers['market.published'] = () => activePublished
+    await writeNotes('Try again')
+    await pause()
+    expect(sent('market.published')).toHaveLength(2)
+    expect(sent('market.saveDraftEdits').at(-1)).toMatchObject({ edits: { notes: 'Try again' } })
+  })
+
+  it('publishes the reopened flow notes before a delayed draft save is acknowledged', async () => {
+    const pending = deferred<MarketPublished>()
+    const save = deferred<PublishDraft>()
+    answers['market.saveDraftEdits'] = () => save.promise
+    answers['market.publishFolder'] = () => listing
+    const close = await openPage({ ...oldEdits, notes: 'Older disk notes' }, plan, pending.promise)
+    close()
+    const mounted = controls()
+    await writeNotes('Latest release notes')
+    mounted.unmount()
+    await act(async () => pending.resolve(activePublished))
+    controls()
+    await pause()
+    expect(sent('market.saveDraftEdits')).toHaveLength(1)
+    await click('button', 'Send version')
+    expect(sent('market.publishFolder').at(-1)).toMatchObject({ notes: 'Latest release notes' })
+  })
+})
+
+describe('first publish cancellation and draft cleanup', () => {
+  it.each(['publish', 'discard'])(
+    'does not resurrect a late save during %s refresh',
+    async (operation) => {
+      const save = deferred<PublishDraft>()
+      answers['market.saveDraftEdits'] = () => save.promise
+      answers['market.discardPublishDraft'] = () => ({})
+      answers['market.publishFolder'] = () => listing
+      const close = await openPage(oldEdits, plan, undefined, 'draft-1')
+      close()
+      controls()
+      await writeNotes('Pending save')
+      await pause()
+      const payload = sent('market.saveDraftEdits').at(-1) as Pick<
+        PublishDraft,
+        'path' | 'manifest' | 'listingId' | 'edits'
+      >
+      expect(payload).toBeTruthy()
+      const refresh = deferred<MarketPublished>()
+      answers['market.published'] = () => refresh.promise
+      await click('button', operation === 'publish' ? 'Send version' : 'Discard draft')
+      await act(async () => save.resolve({ ...activePublished.drafts[0]!, ...payload }))
+      expect(activeStore.getState().loading).toBe(true)
+      await act(async () => refresh.resolve({ ...activePublished, drafts: [] }))
+      await settle()
+      expect(activeStore.getState().published?.drafts).toEqual([])
+    },
+  )
+
+  it('Escape restores the original first-publish text and leaves no unsaved value', async () => {
+    await openPage(undefined, firstPublish)
+    await press(await typeIn('One-liner', 'Cancelled line'), 'Escape')
+    expect(document.body.textContent).not.toContain('Cancelled line')
+    await pause()
+    expect(lastUnsaved()?.description).toBeUndefined()
+  })
+
+  it('keeps the second first-publish edit after closing and reopening a legacy draft', async () => {
+    const close = await openPage(
+      { ...oldEdits, unsaved: { description: 'Legacy line' } },
+      firstPublish,
+    )
+    await press(await typeIn('One-liner', 'First edit'), 'Enter')
+    await pause()
+    await press(await typeIn('One-liner', 'Second edit'), 'Enter')
+    await pause()
+    const saved = (sent('market.saveDraftEdits').at(-1) as { edits: PublishDraftEdits }).edits
+    expect(saved.unsaved).toBeUndefined()
+    close()
+    endPublishFlow(flow!)
+    await openPage(saved, firstPublish)
+    expect(document.body.textContent).toContain('Second edit')
+    expect(document.body.textContent).not.toContain('Legacy line')
+  })
+
+  it('does not flush an empty writesLive draft when closing before the timer', async () => {
+    answers['market.updateListing'] = () => listing
+    const close = await openPage()
+    await press(await typeIn('One-liner', 'Already on the listing'), 'Enter')
+    close()
+    expect(sent('market.saveDraftEdits')).toEqual([])
+  })
+
+  it('does not duplicate a completed autosave on unmount', async () => {
+    const close = await openPage(undefined, firstPublish)
+    await press(await typeIn('One-liner', 'Keep once'), 'Enter')
+    await pause()
+    const count = sent('market.saveDraftEdits').length
+    close()
+    expect(sent('market.saveDraftEdits')).toHaveLength(count)
   })
 })

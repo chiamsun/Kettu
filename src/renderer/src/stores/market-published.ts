@@ -3,11 +3,11 @@
 
 import { create, type StoreApi, type UseBoundStore } from 'zustand'
 import {
+  isSpentDraft,
   reviewVersions,
   sameMarketAccount,
   type MarketAccount,
   type MarketPublished,
-  type PublishDraft,
 } from '@shared/market-publish'
 import { toast } from '@renderer/components/ui/toast'
 import { errorCode, errorMessage, type HostRequest } from '@renderer/lib/host'
@@ -63,7 +63,7 @@ export interface PublishedStore {
   loadAccount(): Promise<void>
   /** Reads the account, its listings and the drafts. */
   load(): Promise<void>
-  keepDraft(draft: PublishDraft, account: PublishedStore['account']): void
+  keepDraft(path: string): (draft: MarketPublished['drafts'][number] | null) => void
 }
 
 export type PublishedStoreHook = UseBoundStore<StoreApi<PublishedStore>>
@@ -75,6 +75,7 @@ export function createPublishedStore(request: HostRequest): PublishedStoreHook {
   let latestAccount = 0
   let latestLoad = 0
   let latestResolvedAccount = 0
+  const edits = new Map<string, number>()
 
   return create<PublishedStore>()((set, get) => {
     const applyAccount = (id: number, account: MarketAccount | null) => {
@@ -88,6 +89,7 @@ export function createPublishedStore(request: HostRequest): PublishedStoreHook {
         // Invalidate any in-flight load started before this account transition so its stale
         // response cannot repopulate `published` or revert `account`.
         if (latestLoad < id) latestLoad = id
+        edits.clear()
         set({ account, published: null, error: null, loading: false, settled: false })
         return
       }
@@ -100,12 +102,19 @@ export function createPublishedStore(request: HostRequest): PublishedStoreHook {
       error: null,
       loading: false,
       settled: false,
-      keepDraft(draft, account) {
-        const { published } = get()
-        if (!published || !sameMarketAccount(published.account, account)) return
-        latestLoad = ++seq
-        const drafts = [...published.drafts.filter((item) => item.path !== draft.path), draft]
-        set({ published: { ...published, drafts }, loading: false })
+      keepDraft(path) {
+        const revision = ++seq
+        const { account } = get()
+        edits.set(path, revision)
+        return (draft) => {
+          if (edits.get(path) !== revision) return
+          if (!draft) edits.set(path, -revision)
+          const { published } = get()
+          if (!draft || !published || !sameMarketAccount(published.account, account)) return
+          const drafts = published.drafts.filter((item) => item.path !== draft.path)
+          if (!isSpentDraft(draft, published.mine)) drafts.unshift(draft)
+          set({ published: { ...published, drafts } })
+        }
       },
       async loadAccount() {
         const id = ++seq
@@ -135,15 +144,22 @@ export function createPublishedStore(request: HostRequest): PublishedStoreHook {
             if (get().account) void get().load()
             return
           }
+          const newer = ({ path }: { path: string }) => (edits.get(path) ?? 0) > id
+          if (sameMarketAccount(published.account, get().published?.account))
+            published.drafts = get()
+              .published!.drafts.filter(newer)
+              .concat(published.drafts.filter((draft) => !newer(draft)))
           noticeRefused(get().published, published)
-          set({ published, account: published.account, loading: false, settled: true })
+          set({ published, account: published.account, loading: false })
         } catch (error) {
           if (id !== latestLoad) return
           if (latestResolvedAccount > id && get().account === null) {
             set({ loading: false })
             return
           }
-          set({ error: errorMessage(error), loading: false, settled: true })
+          set({ error: errorMessage(error), loading: false })
+        } finally {
+          if (id === latestLoad) set({ settled: true })
         }
       },
     }
@@ -169,6 +185,7 @@ export function publishedStore(hostId: string | null, request: HostRequest): Pub
 export function marketPublishedChanged(hostId: string | null): void {
   const state = stores.get(hostId)?.getState()
   if (!state) return
+  if (state.settled) return void state.load()
   if (state.published !== null || state.loading) void state.load()
   else void state.loadAccount()
 }
