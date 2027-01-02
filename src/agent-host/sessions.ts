@@ -15642,7 +15642,7 @@ export class SessionManager {
         ),
         commands,
         usage: clearCost ? { ...usage, cost: null } : usage,
-        suggestion: stored.session?.suggestion ?? null,
+        suggestion: cutAt >= 0 ? null : (stored.session?.suggestion ?? null),
         subagent: isSubagent ? (subagent ?? live.thread.session.subagent) : null,
         ...(swarm ? { swarm } : {}),
         ...storedContext(context),
@@ -17069,6 +17069,10 @@ export class SessionManager {
       undefined,
       commentBatch,
     )
+    if (live.turn && !isStandaloneCompactCommand(content, item)) {
+      live.turn.compactOnly = false
+      if (live.thread.session.suggestion) this.update(live, { suggestion: null })
+    }
     if (live.turn) live.turn.took = [item.id]
     markStepStopTurn(live, item.id)
     this.updateResume.syncRunningSnapshot()
@@ -19069,6 +19073,7 @@ export class SessionManager {
     live.autoSteering = true
     try {
       const resolved = await this.resolveAttachments(live, item.content)
+      const compactOnly = isStandaloneCompactCommand(resolved.shown, item)
       const isUserMessage = !item.approval && !item.kettu && !item.from
       const mentionHandles = opensWithSlash(resolved.wire)
         ? null
@@ -19132,6 +19137,7 @@ export class SessionManager {
         live.turn.entryId = entry.id
         this.recordTurnReportEntry(live, live.turn, entry.id)
         live.turn.content = resolved.shown
+        live.turn.compactOnly = compactOnly
         live.turn.written = resolved.written
         resetWaitSegment(live.turn, now, { ownerReportTurn: isOwnerWorkReportPrompt(item) })
         live.turn.markReadOnEnd = false
@@ -19163,9 +19169,7 @@ export class SessionManager {
         turnStartedAt: now,
         turnStartUsed: knownUsed(live.thread.session.usage),
         updatedAt: now,
-        ...(live.thread.session.suggestion && !isStandaloneCompactCommand(resolved.shown)
-          ? { suggestion: null }
-          : {}),
+        ...(live.thread.session.suggestion && !compactOnly ? { suggestion: null } : {}),
         ...(live.thread.session.suggestionSkippedReason ? { suggestionSkippedReason: null } : {}),
       })
       if (live.turn && !live.turn.ended) {
@@ -19415,6 +19419,7 @@ export class SessionManager {
           return 'cancelled'
         }
         const resolved = await this.resolveAttachments(live, offered?.content ?? item.content)
+        const compactOnly = isStandaloneCompactCommand(resolved.shown, item)
         if (!stillQueued()) return 'cancelled'
         const isUserMessage = !item.approval && !item.kettu && !item.from
         const mentionHandles = opensWithSlash(resolved.wire)
@@ -19571,6 +19576,7 @@ export class SessionManager {
           live.turn.entryId = steered.id
           this.recordTurnReportEntry(live, live.turn, steered.id)
           live.turn.content = resolved.shown
+          live.turn.compactOnly = compactOnly
           live.turn.written = offered?.rewritten
             ? asWritten(resolved.written, offered.rewritten)
             : resolved.written
@@ -19594,7 +19600,7 @@ export class SessionManager {
           const own = !item.approval && !item.kettu && !item.from
           this.noteTurnOrigin(live, [{ ...item, own }], { joins: true, content: item.content })
           applyMidTurnSteerAttendance(live, item, own)
-          if (isStandaloneCompactCommand(live.turn.content)) live.turn.content = resolved.shown
+          if (!compactOnly) live.turn.compactOnly = false
           if (own) {
             live.turn.userSteered = true
             live.turn.delegatedWork = false
@@ -19608,9 +19614,7 @@ export class SessionManager {
         this.update(live, {
           queue: rest,
           ...(rest.length === 0 ? { queuePaused: false } : {}),
-          ...(live.thread.session.suggestion && !isStandaloneCompactCommand(resolved.shown)
-            ? { suggestion: null }
-            : {}),
+          ...(live.thread.session.suggestion && !compactOnly ? { suggestion: null } : {}),
           ...(live.thread.session.suggestionSkippedReason ? { suggestionSkippedReason: null } : {}),
           ...(fromWaiting
             ? {
@@ -19963,6 +19967,7 @@ export class SessionManager {
       ends: [],
       suggestion: null,
       markerSuggestion: null,
+      compactOnly: isStandaloneCompactCommand(content, live.thread.byId[entryId ?? '']),
       providerTurnId: null,
       cacheCheck: {
         knownExpiredBeforeSend,
@@ -20033,7 +20038,7 @@ export class SessionManager {
       turnStartUsed: knownUsed(live.thread.session.usage),
       error: null,
       updatedAt: now,
-      ...(!isStandaloneCompactCommand(content) ? { suggestion: null } : {}),
+      ...(!turn.compactOnly ? { suggestion: null } : {}),
       cacheDrop: null,
       modelWait: null,
       ...(live.thread.session.rewound ? { rewound: null } : {}),

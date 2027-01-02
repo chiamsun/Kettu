@@ -3326,16 +3326,25 @@ describe('shared compact command classification (#15111)', () => {
   })
 
   it('rejects absent, non-text and mixed business content', () => {
+    const image = {
+      type: 'ref' as const,
+      ref: { kind: 'image' as const, mimeType: 'image/png', data: 'AA==' },
+    }
     expect(isStandaloneCompactCommand([])).toBe(false)
-    expect(isStandaloneCompactCommand([{ type: 'image' }])).toBe(false)
+    expect(isStandaloneCompactCommand([image])).toBe(false)
     expect(
       isStandaloneCompactCommand([
         { type: 'text', text: '/compact' },
         { type: 'text', text: 'Fix bug' },
       ]),
     ).toBe(false)
-    expect(
-      isStandaloneCompactCommand([{ type: 'text', text: '/compact' }, { type: 'image' }]),
-    ).toBe(false)
+    expect(isStandaloneCompactCommand([{ type: 'text', text: '/compact' }, image])).toBe(false)
   })
+
+  it.each([{ comments: { count: 1, text: 'Fix it' } }, { commentBatch: { batchId: 'batch-1' } }])(
+    'treats compact carrying %j as business input',
+    (metadata) => {
+      expect(isStandaloneCompactCommand([{ type: 'text', text: '/compact' }], metadata)).toBe(false)
+    },
+  )
 })

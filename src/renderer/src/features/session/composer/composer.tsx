@@ -57,7 +57,6 @@ import type { ModelProvider } from '@shared/providers'
 import type { PaneSelection } from '@renderer/stores/artifacts'
 import type { PendingSwitch } from '@renderer/stores/agent-switch'
 import {
-  isStandaloneCompactCommand,
   isOptimisticSendingId,
   QUEUED_COMMENTS_TEXT,
   type AgentId,
@@ -2376,10 +2375,7 @@ function ComposerInner({
     })
     useSuggestionsStore.getState().stopEditing(sessionId)
     const unshow = shown && !again ? showSending(sessionId, content) : null
-    const releaseSuggestion =
-      shown || (!summary && isStandaloneCompactCommand(content))
-        ? null
-        : suppressSuggestion(sessionId)
+    const releaseSuggestion = shown ? null : suppressSuggestion(sessionId, summary ? [] : content)
     const language = i18n.language || undefined
     const finishSend = trackSendStart()
     run((requestId) =>

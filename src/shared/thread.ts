@@ -196,10 +196,8 @@ import type { SessionImportInfo } from './session-import'
 import { textWidth } from './text-width'
 import { cutText } from './whole-text'
 
-/** A standalone compaction request, optionally with summarization instructions. */
-export function isStandaloneCompactCommand(
-  content: readonly { type: string; text?: string }[],
-): boolean {
+export function isStandaloneCompactCommand(content: readonly UserContent[], meta?: object) {
+  if (meta && ('comments' in meta || 'commentBatch' in meta)) return false
   const first = content.length === 1 ? content[0] : null
   return first?.type === 'text' && /^\s*\/compact(?:\s|$)/i.test(first.text ?? '')
 }

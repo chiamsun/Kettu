@@ -2,13 +2,12 @@
 
 import { decideForkSuggestion } from '@shared/prompt-suggestions'
 import { randomUUID } from 'node:crypto'
-import { isExternalAgent } from '@shared/agents'
+import { harnessOf, isExternalAgent } from '@shared/agents'
 import { limitsHoldingModel, limitLevel } from '@shared/plan-limits'
-import { type SessionView, type ConfigOption, harnessOf, type StopReason } from '@shared/thread'
+import type { SessionView, ConfigOption, StopReason, Patch } from '@shared/thread'
 import type { AgentRuntime } from '../agent-manager/deps'
 import type { SideAnswerEvents, SideAnswer } from '../connection'
 import { logText } from '../localized-error'
-import { isStandaloneCompactCommand, type Patch } from '@shared/thread'
 import type { SessionRecord } from '../storage'
 import {
   type AgySuggestMode,
@@ -264,7 +263,7 @@ export class Suggestions {
       return true
     }
     if (route === null || route === 'claude') return true
-    if (turn.autoCompact || isStandaloneCompactCommand(turn.content)) return true
+    if (turn.compactOnly) return true
     if (options.localOnly) return false
     // Routes below issue an extra request on the session connection, so skip them while an
     // idle-boundary proactive `/compact` is in flight.
@@ -479,9 +478,8 @@ export class Suggestions {
   clearForReply(live: Live, patch: Patch): void {
     if (live.replaying || !live.thread.session.suggestion) return
     const id = patch.op === 'entry.add' ? patch.entry.id : 'id' in patch ? patch.id : ''
-    if (live.thread.byId[id]?.kind === 'agent' && isTurnOutputPatch(live.thread, patch)) {
-      this.host.update(live, { suggestion: null })
-    }
+    if (live.thread.byId[id]?.kind !== 'agent' || !isTurnOutputPatch(live.thread, patch)) return
+    this.host.update(live, { suggestion: null })
   }
 
   /** Stops the fork asked for the session's suggestion; true when one was running. */

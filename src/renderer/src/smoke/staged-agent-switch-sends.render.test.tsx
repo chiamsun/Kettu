@@ -390,10 +390,12 @@ describe('compact suggestion composer sends (#15111)', () => {
       },
     }))
     let answer!: (value: unknown) => void
+    let reject!: (reason: unknown) => void
     requestOverride = (method) =>
       method === 'sessions.queue'
-        ? new Promise((resolve) => {
+        ? new Promise((resolve, fail) => {
             answer = resolve
+            reject = fail
           })
         : undefined
     writeDraft(SESSION, text)
@@ -435,7 +437,7 @@ describe('compact suggestion composer sends (#15111)', () => {
     expect(params.content).toEqual([
       { type: 'text', text: withComment ? '> A passage\n\nFix this passage\n\n' + text : text },
     ])
-    return { answer, content: params.content }
+    return { answer, reject, content: params.content }
   }
 
   async function patch(...patches: import('@shared/thread').Patch[]) {
@@ -451,9 +453,7 @@ describe('compact suggestion composer sends (#15111)', () => {
   it.each(['ready', 'running'] as const)(
     'keeps compact recommendations through the actual send button (%s)',
     async (status) => {
-      const suppress = vi.spyOn(await import('@renderer/stores/threads'), 'suppressSuggestion')
       const sent = await send('/compact', status)
-      expect(suppress).not.toHaveBeenCalled()
       expect(suggestion()).toBe('Run targeted tests')
       await patch({ op: 'session.update', changes: { suggestion: 'Inspect the compacted result' } })
       expect(suggestion()).toBe('Inspect the compacted result')
@@ -485,6 +485,26 @@ describe('compact suggestion composer sends (#15111)', () => {
       expect(suggestion()).toBe('Inspect the fix')
     },
   )
+
+  it('restores a failed queued send during running compaction without a fresh snapshot', async () => {
+    const sent = await send('Fix the bug', 'running')
+    await patch({
+      op: 'entry.add',
+      entry: {
+        kind: 'user',
+        id: 'running-compact',
+        content: [{ type: 'text', text: '/compact' }],
+        at: Date.now(),
+      },
+    })
+    expect(suggestion()).toBeNull()
+    await act(async () => sent.reject(new Error('Queue request failed')))
+    await waitFor(() => expect(suggestion()).toBe('Run targeted tests'))
+    expect(useThreadsStore.getState().replicas[SESSION]!.state!.session.status).toBe('running')
+    await patch({ op: 'session.update', changes: { status: 'ready' } })
+    expect(suggestion()).toBe('Run targeted tests')
+    expect(calls.some((call) => call.method === 'sessions.snapshot')).toBe(false)
+  })
 
   it.each(['ready', 'running'] as const)(
     'clears compact with reply comments through the send button (%s)',

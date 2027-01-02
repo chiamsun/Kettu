@@ -31,6 +31,7 @@ import {
   type ConfigOption,
   type Patch,
   type PatchBatch,
+  type QueuedPrompt,
   type SessionUsage,
   type StopReason,
   type ThreadEntry,
@@ -13704,7 +13705,14 @@ describe('compact suggestion persistence (#15111)', () => {
         return sessions
       },
       internals: () =>
-        sessions as unknown as { live: Map<string, Live>; compactions: ContextCompaction },
+        sessions as unknown as {
+          live: Map<string, Live>
+          compactions: ContextCompaction
+          backgroundWaits: { setWaitingBackground(live: Live, waiting: boolean): void }
+          canAutoSteer(live: Live): boolean
+          steerItemWithOutcome(live: Live, itemId: string): Promise<string>
+          compactionTrigger(live: Live): 'user' | undefined
+        },
       send: (text: string) => sessions.prompt(id, [{ type: 'text', text }]),
       restart: async () => {
         sessions.shutdown()
@@ -13803,6 +13811,7 @@ describe('compact suggestion persistence (#15111)', () => {
     expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
     expect((await fx.snapshot()).session.suggestionSkippedReason ?? null).toBeNull()
 
+    fx.apply({ op: 'session.update', changes: { suggestionSkippedReason: 'context_limit' } })
     fx.scripts.push(async () => {
       fx.compact()
       return result()
@@ -13894,6 +13903,8 @@ describe('compact suggestion persistence (#15111)', () => {
       const queued = await fx.sessions.queue(fx.id, [{ type: 'text', text: 'Fix the next issue' }])
       expect(queued.itemId).toBeTruthy()
       await fx.sessions.sendNow(fx.id, queued.itemId!)
+      expect(live.turn!.content).toEqual([{ type: 'text', text: '/compact' }])
+      expect(fx.internals().compactionTrigger(live)).toBe('user')
       fx.apply({
         op: 'session.update',
         changes: { usage: { used, size: 200_000, cost: null, tokens: null } },
@@ -13915,6 +13926,314 @@ describe('compact suggestion persistence (#15111)', () => {
           samples + (agentId === 'codex' ? 1 : 0),
         )
         expect(fx.connection.forkSession).toHaveBeenCalledTimes(forks + (agentId === 'pi' ? 1 : 0))
+      }
+    },
+  )
+
+  it.each([
+    ['codex', 'startAutoCompact'],
+    ['codex', 'steerAutoCompact'],
+    ['pi', 'startAutoCompact'],
+    ['pi', 'steerAutoCompact'],
+  ] as const)(
+    'keeps compact-only sampling suppressed after automatic compact returns to waiting (%s, %s)',
+    async (agentId, mode) => {
+      const fx = await fixture(agentId, 'fork')
+      let finish!: (value: PromptResult) => void
+      fx.scripts.push(
+        () =>
+          new Promise<PromptResult>((resolve) => {
+            finish = resolve
+          }),
+      )
+      const live = fx.internals().live.get(fx.id)!
+      if (mode === 'startAutoCompact') fx.internals().compactions.startAutoCompact(live)
+      else {
+        await fx.send('Continue business work')
+        await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+        fx.internals().backgroundWaits.setWaitingBackground(live, true)
+        expect(await fx.internals().compactions.steerAutoCompact(live)).toBe('injected')
+      }
+      await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+      fx.compact()
+      fx.internals().backgroundWaits.setWaitingBackground(live, true)
+      expect(live.turn!.autoCompact).toBeUndefined()
+      const compactOnly = live.turn!.compactOnly
+      const samples = fx.connection.sampleNextMessage.mock.calls.length
+      const forks = fx.connection.forkSession.mock.calls.length
+      finish(result())
+      await fx.ready()
+      expect(fx.connection.sampleNextMessage).toHaveBeenCalledTimes(samples)
+      expect(fx.connection.forkSession).toHaveBeenCalledTimes(forks)
+      expect(compactOnly).toBe(true)
+    },
+  )
+
+  it.each(['startAutoCompact', 'steerAutoCompact'] as const)(
+    'blocks business steering while %s is active',
+    async (mode) => {
+      const fx = await fixture('codex', 'fork')
+      const internal = fx.internals()
+      const live = internal.live.get(fx.id)!
+      let finish!: (value: PromptResult) => void
+      fx.scripts.push(
+        () =>
+          new Promise<PromptResult>((resolve) => {
+            finish = resolve
+          }),
+      )
+      if (mode === 'startAutoCompact') internal.compactions.startAutoCompact(live)
+      else {
+        await fx.send('Continue business work')
+        await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+        internal.backgroundWaits.setWaitingBackground(live, true)
+        expect(await internal.compactions.steerAutoCompact(live)).toBe('injected')
+      }
+      await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+      expect(live.turn!.autoCompact).toBeDefined()
+      // Isolate the autoCompact gate from the separate waitingBackground gate.
+      fx.apply({ op: 'session.update', changes: { waitingBackground: true, queuePaused: true } })
+      expect(internal.canAutoSteer(live)).toBe(false)
+      const queued = await fx.sessions.queue(fx.id, [{ type: 'text', text: 'Fix the next issue' }])
+      expect(queued.itemId).toBeTruthy()
+      const steer = vi.spyOn(internal, 'steerItemWithOutcome')
+      expect(await internal.steerItemWithOutcome(live, queued.itemId!)).toBe('blocked')
+      await fx.sessions.sendNow(fx.id, queued.itemId!)
+      expect(steer).toHaveBeenCalledTimes(2)
+      expect(await steer.mock.results[1]!.value).toBe('blocked')
+      expect(live.thread.session.queue.map((item) => item.id)).toEqual([queued.itemId])
+      await fx.sessions.unqueue(fx.id, queued.itemId!)
+      finish({ ...result(), stopReason: 'cancelled' })
+      await fx.ready()
+    },
+  )
+
+  it('blocks business steering when automatic compaction starts during preparation', async () => {
+    const fx = await fixture('codex', 'fork')
+    let finish!: (value: PromptResult) => void
+    fx.scripts.push(
+      () =>
+        new Promise<PromptResult>((resolve) => {
+          finish = resolve
+        }),
+    )
+    await fx.send('Continue business work')
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+    const internal = fx.internals()
+    const live = internal.live.get(fx.id)!
+    const queued = await fx.sessions.queue(fx.id, [{ type: 'text', text: 'Fix the next issue' }])
+    expect(queued.itemId).toBeTruthy()
+    const beforeDelivery = vi.fn(async () => {
+      expect(await internal.compactions.steerAutoCompact(live)).toBe('injected')
+    })
+    live.kettuQueued.set(queued.itemId!, { beforeDelivery })
+    expect(await internal.steerItemWithOutcome(live, queued.itemId!)).toBe('blocked')
+    expect(beforeDelivery).toHaveBeenCalledOnce()
+    expect(live.turn!.autoCompact).toBeDefined()
+    expect(live.thread.session.queue.map((item) => item.id)).toEqual([queued.itemId])
+    await fx.sessions.unqueue(fx.id, queued.itemId!)
+    finish(result())
+    await fx.ready()
+  })
+
+  it.each([
+    ['codex', 'startAutoCompact', 'sendNow'],
+    ['codex', 'steerAutoCompact', 'sendNow'],
+    ['pi', 'startAutoCompact', 'sendNow'],
+    ['pi', 'steerAutoCompact', 'sendNow'],
+    ['codex', 'startAutoCompact', 'tryAutoSteer'],
+    ['codex', 'steerAutoCompact', 'tryAutoSteer'],
+    ['pi', 'startAutoCompact', 'tryAutoSteer'],
+    ['pi', 'steerAutoCompact', 'tryAutoSteer'],
+  ] as const)(
+    'resumes sampling after business input joins %s %s via %s',
+    async (agentId, mode, dispatch) => {
+      const fx = await fixture(agentId, 'fork')
+      const { compactions, live: lives } = fx.internals()
+      const live = lives.get(fx.id)!
+      let finish!: (value: PromptResult) => void
+      fx.scripts.push(
+        () =>
+          new Promise<PromptResult>((resolve) => {
+            finish = resolve
+          }),
+      )
+      if (mode === 'startAutoCompact') {
+        compactions.startAutoCompact(live)
+      } else {
+        await fx.send('Continue the task')
+        await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+        live.turn!.settledByWait = true
+        fx.apply({ op: 'session.update', changes: { waitingBackground: true } })
+        expect(await compactions.steerAutoCompact(live)).toBe('injected')
+      }
+      await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+      expect(live.turn!.autoCompact).toBeDefined()
+      const compactOnlyBefore = live.turn!.compactOnly
+      fx.compact()
+      fx.internals().backgroundWaits.setWaitingBackground(live, true)
+      expect(live.turn!.autoCompact).toBeUndefined()
+      const compactOnlyAfterWaiting = live.turn!.compactOnly
+      expect(fx.internals().canAutoSteer(live)).toBe(true)
+      if (dispatch === 'tryAutoSteer') {
+        const internal = fx.sessions as unknown as {
+          tryAutoSteer(live: Live, item: QueuedPrompt): Promise<{ itemId: string | null }>
+        }
+        expect(
+          await internal.tryAutoSteer(live, {
+            id: 'business-steer',
+            at: Date.now(),
+            content: [{ type: 'text', text: 'Fix the next issue' }],
+          }),
+        ).toEqual({ itemId: null })
+      } else {
+        fx.apply({ op: 'session.update', changes: { queuePaused: true } })
+        const queued = await fx.sessions.queue(fx.id, [
+          { type: 'text', text: 'Fix the next issue' },
+        ])
+        expect(queued.itemId).toBeTruthy()
+        await fx.sessions.sendNow(fx.id, queued.itemId!)
+      }
+      const compactOnlyAfterBusiness = live.turn!.compactOnly
+      expect(live.thread.session.queue).toEqual([])
+      expect(live.thread.session.suggestion).toBeNull()
+      const samples = fx.connection.sampleNextMessage.mock.calls.length
+      const forks = fx.connection.forkSession.mock.calls.length
+      fx.reply()
+      finish(result())
+      await fx.ready()
+      await vi.waitFor(async () =>
+        expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests'),
+      )
+      expect(fx.connection.sampleNextMessage).toHaveBeenCalledTimes(
+        samples + (agentId === 'codex' ? 1 : 0),
+      )
+      expect(fx.connection.forkSession).toHaveBeenCalledTimes(forks + (agentId === 'pi' ? 1 : 0))
+      expect(compactOnlyBefore).toBe(true)
+      expect(compactOnlyAfterWaiting).toBe(true)
+      expect(compactOnlyAfterBusiness).toBe(false)
+    },
+  )
+
+  it.each([
+    ['tryAutoSteer', 'comments'],
+    ['tryAutoSteer', 'commentBatch'],
+    ['steerItemWithOutcome', 'comments'],
+    ['steerItemWithOutcome', 'commentBatch'],
+    ['openTurn', 'comments'],
+    ['openTurn', 'commentBatch'],
+  ] as const)('clears suggestions and samples compact with %s %s', async (dispatch, metadata) => {
+    const fx = await fixture('codex', 'fork')
+    let finish!: (value: PromptResult) => void
+    fx.scripts.push(
+      () =>
+        new Promise<PromptResult>((resolve) => {
+          finish = resolve
+        }),
+    )
+    await fx.send('/compact')
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+    const live = fx.internals().live.get(fx.id)!
+    const comments = metadata === 'comments' ? { count: 1, text: 'Fix this passage' } : undefined
+    const commentBatch =
+      metadata === 'commentBatch'
+        ? {
+            batchId: 'bat_01ARZ3NDEKTSV4RRFFQ69G5FAV',
+            artifactId: 'art_01ARZ3NDEKTSV4RRFFQ69G5FAV',
+            title: 'Review comments',
+            items: [
+              {
+                threadId: 'thr_01ARZ3NDEKTSV4RRFFQ69G5FAV',
+                n: 1,
+                text: 'Fix it',
+                where: 'paragraph',
+              },
+            ],
+          }
+        : undefined
+    if (dispatch === 'tryAutoSteer') {
+      live.turn!.settledByWait = true
+      fx.apply({ op: 'session.update', changes: { waitingBackground: true } })
+    }
+    const samples = fx.connection.sampleNextMessage.mock.calls.length
+    const queued = await fx.sessions.queue(
+      fx.id,
+      [{ type: 'text', text: '/compact' }],
+      undefined,
+      undefined,
+      comments,
+      commentBatch ? { commentBatch } : undefined,
+    )
+    // Read the patch queue before a snapshot flushes it.
+    const clearedAtEnqueue = live.thread.session.suggestion
+    if (dispatch !== 'tryAutoSteer') {
+      expect(queued.itemId).toBeTruthy()
+      fx.apply({ op: 'session.update', changes: { suggestion: 'Run targeted tests' } })
+      if (dispatch === 'openTurn') {
+        fx.apply({ op: 'session.update', changes: { queuePaused: true } })
+        finish(result())
+        await fx.ready()
+        const previous = finish
+        fx.scripts.push(
+          () =>
+            new Promise<PromptResult>((resolve) => {
+              finish = resolve
+            }),
+        )
+        await fx.sessions.resumeQueue(fx.id)
+        await vi.waitFor(() => expect(finish).not.toBe(previous))
+      } else {
+        live.turn!.settledByWait = true
+        fx.apply({ op: 'session.update', changes: { waitingBackground: true } })
+        await fx.sessions.sendNow(fx.id, queued.itemId!)
+      }
+    } else {
+      expect(queued.itemId).toBeNull()
+    }
+    expect(clearedAtEnqueue).toBeNull()
+    expect(live.thread.session.suggestion).toBeNull()
+    finish(result())
+    await fx.ready()
+    await vi.waitFor(() =>
+      expect(fx.connection.sampleNextMessage).toHaveBeenCalledTimes(samples + 1),
+    )
+    expect((await fx.snapshot()).session.suggestion).toBe('Run targeted tests')
+  })
+
+  it.each(['live', 'offline'] as const)(
+    'drops a stale stored suggestion when an unpersisted rewind is reopened (%s)',
+    async (mode) => {
+      const fx = await fixture()
+      await fx.sessions.flush()
+      const live = fx.internals().live.get(fx.id)!
+      const stored = fx.db.load(fx.id)!
+      const entryId = stored.entries.find(({ entry }) => entry.kind === 'user')!.entry.id
+      live.record.rewound = {
+        entryId,
+        turns: 1,
+        draft: [{ type: 'text', text: 'Revised prompt' }],
+        used: null,
+        point: { ref: null, text: 'Inspect the change', occurrence: 1 },
+      }
+      expect(stored.session.suggestion).toBe('Run targeted tests')
+      if (mode === 'live') {
+        const internal = fx.sessions as unknown as { fill(live: Live, stored: StoredThread): void }
+        internal.fill(live, stored)
+        expect(live.thread.session.suggestion).toBeNull()
+        expect(live.thread.order).not.toContain(entryId)
+      } else {
+        const internal = fx.sessions as unknown as {
+          threadPages: {
+            storedSnapshot(
+              record: SessionRecord,
+              page: ReturnType<ThreadDb['page']>,
+            ): { session: { suggestion?: string | null } }
+          }
+        }
+        expect(
+          internal.threadPages.storedSnapshot(live.record, fx.db.page(fx.id, null)).session
+            .suggestion,
+        ).toBeNull()
       }
     },
   )

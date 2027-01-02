@@ -25,7 +25,6 @@ import {
   type PatchBatch,
   type PlanEntry,
   type SessionSnapshot,
-  type SessionStatus,
   type ThreadEntry,
   type ThreadState,
   type UserContent,
@@ -1967,10 +1966,6 @@ function sameContent(a: readonly UserContent[], b: readonly UserContent[]): bool
   return refsA.every((ref, i) => sameRef(ref, refsB[i]!))
 }
 
-function isIdleStatus(status: SessionStatus): boolean {
-  return status === 'ready' || status === 'closed'
-}
-
 function hasPendingSend(sessionId: string): boolean {
   return (
     sending.get(sessionId)?.some(({ entry }) => !isStandaloneCompactCommand(entry.content)) ||
@@ -1995,8 +1990,7 @@ function withRestoredSuggestion(
     previous === null ||
     superseded ||
     hasPendingSend(sessionId) ||
-    state.session.suggestion != null ||
-    !isIdleStatus(state.session.status)
+    state.session.suggestion != null
   ) {
     return state
   }
@@ -2007,10 +2001,7 @@ function withRestoredSuggestion(
 
 function markSupersededFromPatches(sessionId: string, patches: readonly Patch[]): void {
   const supersedes = patches.some(
-    (patch) =>
-      patch.op === 'session.update' &&
-      ('suggestion' in patch.changes ||
-        (patch.changes.status !== undefined && !isIdleStatus(patch.changes.status))),
+    (patch) => patch.op === 'session.update' && 'suggestion' in patch.changes,
   )
   if (!supersedes) return
   for (const item of sending.get(sessionId) ?? []) item.suggestionSuperseded = true
@@ -2018,13 +2009,12 @@ function markSupersededFromPatches(sessionId: string, patches: readonly Patch[])
 }
 
 function markSupersededFromSnapshot(sessionId: string, state: ThreadState): void {
-  const idle = isIdleStatus(state.session.status)
   const reported = state.session.suggestion ?? null
   for (const item of sending.get(sessionId) ?? []) {
-    if (!idle || reported !== item.clearedSuggestion) item.suggestionSuperseded = true
+    if (reported !== item.clearedSuggestion) item.suggestionSuperseded = true
   }
   for (const hold of suggestionHolds.get(sessionId) ?? []) {
-    if (!idle || reported !== hold.clearedSuggestion) hold.superseded = true
+    if (reported !== hold.clearedSuggestion) hold.superseded = true
   }
 }
 
@@ -2044,10 +2034,7 @@ function hasSuggestionAfter(patches: readonly Patch[], index: number): boolean {
  * thread entry (such as an agent switch) is in flight. Call the returned function with `true`
  * when the send fails to restore the cleared suggestion if it was not superseded meanwhile.
  */
-export function suppressSuggestion(
-  sessionId: string,
-  content: UserContent[] = [],
-): (restore?: boolean) => void {
+export function suppressSuggestion(sessionId: string, content: UserContent[] = []) {
   if (isStandaloneCompactCommand(content)) return () => undefined
   const replica = useThreadsStore.getState().replicas[sessionId]
   const hold: SuggestionHold = {
@@ -2097,9 +2084,7 @@ export function showSending(
     sentAt: Date.now(),
     after,
     empty: Boolean(replica?.state) && after === null,
-    clearedSuggestion: isStandaloneCompactCommand(content)
-      ? null
-      : (replica?.state?.session.suggestion ?? null),
+    clearedSuggestion: replica?.state?.session.suggestion ?? null,
     suggestionSuperseded: false,
   }
   list.push(item)
@@ -2118,7 +2103,7 @@ export function showSending(
     const current = useThreadsStore.getState().replicas[sessionId]
     if (current?.state) {
       let next = withoutEntry(current.state, item.entry.id)
-      if (options?.restoreSuggestion) {
+      if (options?.restoreSuggestion && !isStandaloneCompactCommand(content)) {
         next = withRestoredSuggestion(
           sessionId,
           next,
@@ -2202,11 +2187,11 @@ function applySettledSending(
   patches: readonly Patch[],
 ): ThreadState {
   for (const id of matched.settledIds) state = withoutEntry(state, id)
-  if (suggestionHolds.has(sessionId)) state = withClearedSuggestion(state)
   if (matched.lastEchoIndex >= 0 && !hasSuggestionAfter(patches, matched.lastEchoIndex))
     state = withClearedSuggestion(state)
   if (matched.remaining.length === 0) {
     sending.delete(sessionId)
+    if (suggestionHolds.has(sessionId)) state = withClearedSuggestion(state)
     return state
   }
   sending.set(sessionId, matched.remaining)
@@ -2244,18 +2229,24 @@ function settleSnapshot(sessionId: string, state: ThreadState): ThreadState {
 /** `state` with the messages still sending at its end, in the order they were sent. */
 function withSending(sessionId: string, state: ThreadState): ThreadState {
   const list = sending.get(sessionId) ?? []
-  if (list.some(({ entry }) => !isStandaloneCompactCommand(entry.content)))
-    state = withClearedSuggestion(state)
+  const clearSuggestion = hasPendingSend(sessionId) && state.session.suggestion != null
   const ids = new Set(list.map((item) => item.entry.id))
   const tail = state.order.slice(state.order.length - list.length)
   const entriesUnchanged = list.every(
     (item, i) => tail[i] === item.entry.id && state.byId[item.entry.id] === item.entry,
   )
-  if (entriesUnchanged) return state
+  if (entriesUnchanged && !clearSuggestion) return state
+  const session = clearSuggestion ? { ...state.session, suggestion: null } : state.session
+  if (entriesUnchanged) {
+    const next = { ...state, session }
+    shareSignatureSlot(state, next)
+    return next
+  }
   const byId = { ...state.byId }
   for (const item of list) byId[item.entry.id] = item.entry
   return {
     ...state,
+    session,
     byId,
     order: [...state.order.filter((id) => !ids.has(id)), ...list.map((item) => item.entry.id)],
   }

@@ -399,7 +399,14 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         op: 'session.update',
         changes: { suggestion: text },
       })
-      return { threads, id, content, echo, batch, recommend, suggestion }
+      const refresh = async (reported: string | null = 'Run targeted tests') => {
+        snapshot.seq = ++seq
+        snapshot.session.suggestion = reported
+        threads.rewatchAll()
+        await flushMicrotasks()
+        expect(hostMock).toHaveBeenCalledWith('sessions.snapshot', { sessionId: id, from: 0 })
+      }
+      return { threads, id, content, echo, batch, recommend, suggestion, refresh }
     }
 
     it.each(['/compact', '  /CoMpAcT retain decisions'])(
@@ -457,6 +464,111 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         expect(fx.suggestion()).toBe('Run targeted tests')
         compact({ restoreSuggestion: true })
         expect(fx.suggestion()).toBe('Run targeted tests')
+      },
+    )
+
+    it.each(['sending', 'hold'] as const)(
+      'restores a failed business %s during running compaction',
+      async (kind) => {
+        const fx = await fixture('running')
+        const compact = fx.threads.showSending(fx.id, fx.content('/compact'))
+        let cancel: () => void
+        if (kind === 'sending') {
+          const unshow = fx.threads.showSending(fx.id, fx.content('Continue'))
+          cancel = () => unshow({ restoreSuggestion: true })
+        } else {
+          const release = fx.threads.suppressSuggestion(fx.id)
+          cancel = () => release(true)
+        }
+        expect(fx.suggestion()).toBeNull()
+        cancel()
+        expect(fx.suggestion()).toBe('Run targeted tests')
+        fx.batch(fx.echo('/compact'), { op: 'session.update', changes: { status: 'ready' } })
+        compact({ restoreSuggestion: true })
+        expect(fx.suggestion()).toBe('Run targeted tests')
+      },
+    )
+
+    it.each([
+      ['sending', 'status patch'],
+      ['hold', 'status patch'],
+      ['sending', 'unchanged snapshot'],
+      ['hold', 'unchanged snapshot'],
+    ] as const)('restores a failed running %s after %s during compaction', async (kind, sync) => {
+      const fx = await fixture('running')
+      let cancel: () => void
+      if (kind === 'sending') {
+        const unshow = fx.threads.showSending(fx.id, fx.content('Continue'))
+        cancel = () => unshow({ restoreSuggestion: true })
+      } else {
+        const release = fx.threads.suppressSuggestion(fx.id)
+        cancel = () => release(true)
+      }
+      expect(fx.suggestion()).toBeNull()
+      if (sync === 'status patch') {
+        fx.batch({ op: 'session.update', changes: { status: 'running' } })
+      } else {
+        await fx.refresh()
+      }
+      cancel()
+      expect(fx.suggestion()).toBe('Run targeted tests')
+      fx.batch({ op: 'session.update', changes: { status: 'ready' } })
+      expect(fx.suggestion()).toBe('Run targeted tests')
+    })
+
+    it.each([
+      ['sending', 'new suggestion'],
+      ['hold', 'new suggestion'],
+      ['sending', 'accepted business'],
+      ['hold', 'accepted business'],
+      ['sending', 'new reply'],
+      ['hold', 'new reply'],
+      ['sending', 'cleared snapshot'],
+      ['hold', 'cleared snapshot'],
+      ['sending', 'new suggestion snapshot'],
+      ['hold', 'new suggestion snapshot'],
+    ] as const)(
+      'does not revive a failed running %s after %s supersedes it',
+      async (kind, winner) => {
+        const fx = await fixture('running')
+        let cancel: () => void
+        if (kind === 'sending') {
+          const unshow = fx.threads.showSending(fx.id, fx.content('Continue'))
+          cancel = () => unshow({ restoreSuggestion: true })
+        } else {
+          const release = fx.threads.suppressSuggestion(fx.id)
+          cancel = () => release(true)
+        }
+        if (winner === 'new suggestion') fx.batch(fx.recommend('A newer step'))
+        if (winner === 'accepted business') {
+          fx.batch(fx.echo('Accepted work'), {
+            op: 'session.update',
+            changes: { suggestion: null, queue: [] },
+          })
+        }
+        if (winner === 'new reply') {
+          fx.batch(
+            {
+              op: 'entry.add',
+              entry: {
+                kind: 'agent',
+                id: 'new-reply',
+                markdown: 'Fresh output',
+                streaming: false,
+                attachments: [],
+              },
+            },
+            { op: 'session.update', changes: { suggestion: null } },
+          )
+        }
+        if (winner === 'cleared snapshot') await fx.refresh(null)
+        if (winner === 'new suggestion snapshot') await fx.refresh('A newer step')
+        cancel()
+        expect(fx.suggestion()).toBeNull()
+        fx.batch({ op: 'session.update', changes: { status: 'ready' } })
+        expect(fx.suggestion()).toBeNull()
+        fx.batch(fx.recommend('The next recommendation'))
+        expect(fx.suggestion()).toBe('The next recommendation')
       },
     )
 

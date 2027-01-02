@@ -365,7 +365,7 @@ export class ThreadPages {
             config: page.session.config,
             commands: page.session.commands,
             usage: storedUsage ?? null,
-            suggestion: page.session.suggestion ?? null,
+            suggestion: record.rewound ? null : (page.session.suggestion ?? null),
             subagent,
             ...(page.session.swarm ? { swarm: page.session.swarm } : {}),
             ...storedContext(page.session.context),

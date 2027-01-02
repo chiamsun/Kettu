@@ -111,7 +111,7 @@ export function storedSession(
     speed: view.speed ?? null,
     lastRequest,
     turnCache: view.turnCache ?? null,
-    ...(view.suggestion ? { suggestion: view.suggestion } : {}),
+    ...(view.suggestion?.trim() ? { suggestion: view.suggestion } : {}),
     ...(view.swarm ? { swarm: view.swarm } : {}),
   }
 }

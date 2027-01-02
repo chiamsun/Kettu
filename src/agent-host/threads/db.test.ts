@@ -429,6 +429,11 @@ describe('the thread database', () => {
     },
   )
 
+  it('omits blank suggestions on write as well as on read (#15111)', () => {
+    expect(storedSession(view({ suggestion: ' \t\n' })).suggestion).toBeUndefined()
+    expect(storedSession(view({ suggestion: '  Run tests  ' })).suggestion).toBe('  Run tests  ')
+  })
+
   it('keeps the last context breakdown with the session view across a reopen', () => {
     const file = tempFile()
     const db = open(file)

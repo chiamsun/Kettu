@@ -517,6 +517,7 @@ export class ContextCompaction {
     if (live.turn && !live.turn.ended) {
       resetWaitSegment(live.turn, now)
       live.turn.autoCompact = {}
+      live.turn.compactOnly = true
     }
     live.interruptibleWaits.clear()
     this.host.suggestions.stopSuggesting(live.id)

@@ -1,9 +1,8 @@
 // Immediate stop handling when the user sends a plain-text stop message via `sessions.queue`
 // into a running local workflow step session, plus queued send-now / cancel-to-send-next orchestration.
 
-import type { QueuedPrompt, UserContent } from '@shared/thread'
+import { isStandaloneCompactCommand, type QueuedPrompt, type UserContent } from '@shared/thread'
 import { isStopIntent } from '@shared/workflow-stop-intent'
-import { isStandaloneCompactCommand } from '@shared/thread'
 import { HostError } from '../errors'
 import { t } from '../i18n'
 import { canSend } from './agent-tasks'
@@ -158,12 +157,10 @@ export async function enqueueQueuedPrompt(
     insertAt === -1
       ? [...queue, item]
       : [...queue.slice(0, insertAt), item, ...queue.slice(insertAt)]
+  const compactOnly = isStandaloneCompactCommand(item.content, item)
   host.update(live, {
     queue: nextQueue,
-    ...(live.thread.session.suggestion &&
-    (!isStandaloneCompactCommand(item.content) || item.comments || item.commentBatch)
-      ? { suggestion: null }
-      : {}),
+    ...(live.thread.session.suggestion && !compactOnly ? { suggestion: null } : {}),
     ...(live.thread.session.suggestionSkippedReason ? { suggestionSkippedReason: null } : {}),
     ...(clearedInterrupted ? { interrupted: null } : {}),
   })
